@@ -44,6 +44,8 @@
 
 `seq` 属于每个连接，自 1 起单调递增：它给的是该连接收到的事件序号，不是宿主自身的历史。帧为文本帧、一帧一个 JSON 对象、单帧上限 10 MiB（10485760 字节）。空闲连接每 20 秒探活一次；客户端以 pong 回应 ping，桥接侧同样如此。客户端在收到 ping 后 10 秒内一帧都没发，连接会以关闭码 4000 关闭；没有对应 ping 的 pong 仍被忽略。
 
+当开启 `transportDirect` 且独立 TCP 监听已绑定时，`hello.r.capabilities` 会包含 `transport.p2p.v1`，已配对的 `hello.r` 还会附带 `transport`：完整的签名候选包（`version`、`hostIdentity`、`hostPublicKey`、`bootId`、`generation`、`issuedAt`、`expiresAt`、`capabilities`、`candidates`、`nonce`、`sig`）。它沿用现有 Protocol v1 socket，不新增 RPC 方法、事件主题或协议 minor。未配对会话拿不到 `transport`；主入口与中继入口的会话通过同一个 hub 获得同样的能力交集结果。候选只包含真实监听端口上的被动 TCP WebSocket origin：局域网地址为 tier 0（`ws` 或 `wss`），公网 `wss` origin 为 tier 1；UDP、QUIC、simultaneous-open、通配地址与回环候选一律不公告。监听停止后，新的 `hello.r` 不再公告 `transport.p2p.v1` 与 `transport`。
+
 ## 方法集
 
 | 方法 | 请求 `p` | 响应 `r` |
@@ -273,6 +275,14 @@ curl -s http://127.0.0.1:3080/remote-bridge/pair/token
 | `cfAccountId` | string | `undefined` | 用于 ingress-sync 的 Cloudflare 账户 ID。 |
 | `cfTunnelId` | string | `undefined` | 用于 ingress-sync 的 Cloudflare 命名隧道 ID。 |
 | `profile` | string | `'desktop'` | 受管 profile 名称（缺省读取 `$DSH_PROFILE` 或 `'desktop'`）。 |
+| `transportDirect` | boolean | `false` | 启动独立的直连 `/ios/v1` 宿主传输网关。未写该字段时，`$DSH_REMOTE_BRIDGE_TRANSPORT_DIRECT`（`1` 或 `true`）也可开启。 |
+| `transportBindHost` | string | `'0.0.0.0'` | 直连监听的 TCP 绑定地址。 |
+| `transportPort` | integer | `0` | 直连监听的 TCP 端口（`0` 由内核分配临时端口；候选使用真实绑定端口）。 |
+| `transportPublicOrigins` | string[] | `[]` | 端口映射等场景追加的规范 origin（公网 tier 1 `wss://` 或局域网 tier 0 `ws://`），按同一套规则校验。 |
+| `transportTlsKeyPath` | string | `undefined` | WSS 使用的 TLS 私钥 PEM 文件路径；必须同时配置 `transportTlsCertPath`。 |
+| `transportTlsCertPath` | string | `undefined` | WSS 使用的 TLS 证书 PEM 文件路径；必须同时配置 `transportTlsKeyPath`。 |
+| `rendezvous` | boolean | `true` | 解析到 Go relayservice 基址时向其 Rendezvous 发布签名候选包。 |
+| `rendezvousUrl` | string | `undefined` | `/rendezvous/v1/bundles/{hostIdentity}` 所在的 Go relayservice 裸基址（必须 HTTPS；本机回环测试可用 HTTP）；环境变量回退为 `$DSH_REMOTE_BRIDGE_RENDEZVOUS_URL`。未写时仅从以 `/v1/relay` 结尾的中继控制面地址派生（默认 Cloudflare `/api/relay` 不触发派生）。 |
 
 本文中的协议级取值——30 秒一次性 bootstrap token、仅 loopback 的 token 端点、10 MiB 单帧上限、固定的 `/ios/v1` 路径——都是协议 v1 常量而非可配置项。配对与吊销保存在 `$DSH_HOME/remote-bridge/devices.json` 设备名册中。
 
@@ -354,6 +364,8 @@ dsh plugin --profile web add link:$(pwd)/packages/dsh-remote-bridge
 - **一张图只能由点过它的那条会话取。** `session.attachment.path` 只在拿到的字符串逐字节等于**这次会话自己的持久 transcript** 点过的某个路径时才回字节：来源是消息体里的 offload 占位符，或持久工具结果发布的图像引用。白名单每次请求都从该会话自己的存储现算，别的什么都不读——走的就是 `session.history.deep` 那条持久读面、同一道栅栏，所以父会话不是本连接可读的委派子会话在任何存储调用之前就被拒——而客户端一个路径都贡献不了。白名单与字节之间还立着四道判定：逐字节相等、`realpath()` 必须解析回它自己（指向别处的软链接被拒而不是被跟随）、那里必须是常规文件、头几个字节必须是四种图像签名之一；扩展名一律不看。白名单之外的文件一个都不读，也不会去列目录。不是宿主绝对路径的条目根本不进白名单，所以 `browser_screenshot` 那个磁盘上没有对应文件的插件命名空间名永远发不出去。
 - **中继档位分流与授权凭据边界。** 名册（`devices.json`）schema 3 → 4，每台设备行新增可选的 `relay: {grant, receivedAt}`。那枚 `grant` 是账号服务签发的 30 天 HS256 凭据，经**已配对的加密连接**由手机交给宿主，宿主只把它原样放进 claim 请求体。宿主因此仍然不知道账号是谁、也不知道档位：它只知道「我有没有一份被中继承认的租约」。档位判定发生在自建中继与账号服务之间的一次回环请求里，中继只把额度写进租约行，不落任何用户标识。`hello.relay`、能力名 `relay.tier.v1`、`relay.grant` 这一帧**只在配置了第二个会合点时才存在**；不配置时握手逐字节等于今天，那一帧回 `unknown-method`。两个配置项名：`relaySecondaryControlUrl` 与 `relaySecondaryPublicSuffix`，缺省都不配置。
 - **`ui_present` 执行宿主边界。** `ui_present` 声明 `host: 'independent'`（DSH 0.3.0-rc.2+）：它仅通过宿主 hub 向已配对的远程客户端推送自包含 HTML 交互卡片，不读写任何宿主或远程执行环境文件系统。
+- **直连传输监听与持久宿主身份。** P-256 签名密钥只生成一次，以 base64url 编码的 PKCS#8 DER 存放在 `$DSH_HOME/remote-bridge/host-transport-key.json`（权限 `0600`）；已有文件损坏时直接失败关闭，绝不静默重铸成另一个身份。`hostPublicKey` 是 base64url SPKI DER，`hostIdentity` 是 SPKI 字节 SHA-256 的 base64url（43 字符）。每次监听启动都生成新的 16 字节 `bootId`，每个新签发的 60 秒快照严格递增 `generation`（`nonce` 每包独立生成，避免撞上服务端同代等价冲突判定）。网关在自己的 TCP 端口上独立运行 `http.Server` 或 `https.Server`，只服务 `/ios/v1` 的 WebSocket 升级，并复用与主桥完全相同的设备名册升级处理器（`Authorization: Bearer` 或兼容旧 `?token=`、`hello.r.auth` 返回 `paired`/`unpaired`、未配对三方法白名单）。其它升级路径回 404，`/ios/v1` 上的非 WebSocket 请求回 400，直连端口上所有普通 HTTP 请求一律回 404——仅 loopback 的 `/remote-bridge/pair/token` 绝不挂载到该端口，它原有的 loopback 与 `Host` 双重门禁完全不变。明文 `ws://` 局域网候选靠 Bearer 令牌鉴权，不能抵抗局域网主动中间人；有此威胁模型时应配置 `wss` 并使用正常证书链校验。端口映射或公网 `wss://` 候选只在配置或绑定存在时公告，它不是 NAT 打洞，桥也不为其公网可达性背书。
+- **Rendezvous 租约隔离与读取令牌生命周期。** 发布使用独立持久化的专用租约文件 `$DSH_HOME/remote-bridge/rendezvous-lease.json`（权限 `0600`），绝不复用 profile 主中继身份的租约，停止时也绝不释放旧中继租约。每次 `PUT /rendezvous/v1/bundles/{hostIdentity}` 携带 `X-Relay-Lease-Id` 与 `Authorization: Bearer <lease secret>`，包签名是对去掉 `sig` 后的 RFC 8785 JCS 字节前拼 `WhaleTransportBundleV1` 加一个 LF 字节后做 ES256（原始 64 字节 `r||s`）。请求不跟随重定向，非回环明文 HTTP 基址直接拒绝（仅本机回环 HTTP 用于本地测试），超过 32 KiB 的请求体不发送。明文 `readToken` 与 `readTokenExpiresAt` 只存在发布器内存里（不写日志、不进 URL 或候选）：服务端返回明文时保存，普通刷新沿用原令牌，在令牌缺失、剩余寿命不足 6 小时或显式 `runNow(true)` 时通过 `X-Rendezvous-Read-Token` 轮换（并强制新代次，使服务端幂等早退不会跳过轮换）。自读遇 401 时清除本地读取令牌待重发，`lease-stale` 在下一轮强制重新 claim。`stop()` 清理定时器与本地令牌，并尽力释放且只释放这条专用租约，服务端随之删除对应 Rendezvous 条目；旧中继租约保持活跃。部署边界：目标必须是 Go relayservice，且其前置反代要在裸控制域名上同时放行 `/v1/relay/*` 与 `/rendezvous/v1/*`（属于本包之外的 Nginx location 配置）；开启档位门禁的 Go 中继还需要已配对设备的 relay grant 才能 claim。Cloudflare Worker `/api/relay` 租约不能授权 Go Rendezvous。本包不把 `readToken` 下发给手机端，也不声称手机端跨端 `GET` 已闭环；手机端继续依赖本地直连地址或已配对 `hello.r.transport`。
 
 ## 已知限制
 

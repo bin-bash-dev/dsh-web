@@ -4,6 +4,7 @@ import type { Duplex } from 'node:stream'
 import type { BridgeTransport, ConnectionAuth } from '../core/connection.ts'
 import { MAX_FRAME_BYTES, outboundPayloadOf } from '../core/envelope.ts'
 import type { BridgeHub } from '../core/hub.ts'
+import type { DeviceRoster } from '../core/devices.ts'
 import {
   CLOSE_PROTOCOL_ERROR,
   CLOSE_TOO_LARGE,
@@ -112,6 +113,41 @@ export interface UpgradeHandoff {
 
 
 
+
+export function createBridgeUpgradeHandler(
+  hub: BridgeHub,
+  roster: DeviceRoster,
+  log: (message: string) => void,
+): (req: IncomingMessage, socket: Duplex, head: Buffer) => Promise<void> {
+  return async (req, socket, head) => {
+    if (!isWebSocketUpgrade(req)) {
+      refuseUpgrade(socket, 400, 'Bad Request')
+      return
+    }
+    const key = readSecWebSocketKey(req)
+    if (key === undefined) {
+      refuseUpgrade(socket, 400, 'Bad Request')
+      return
+    }
+    try {
+      await roster.load()
+    } catch (error) {
+      log(`could not read the device roster: ${String(error)}`)
+      refuseUpgrade(socket, 503, 'Service Unavailable')
+      return
+    }
+    const token = presentedTokenOf(req)
+    const device = token === undefined ? undefined : roster.authenticate(token)
+    const auth: ConnectionAuth | undefined = device === undefined ? undefined : { deviceId: device.deviceId }
+    serveUpgrade({
+      socket,
+      secWebSocketKey: key,
+      head,
+      hub,
+      ...(auth === undefined ? {} : { auth }),
+    })
+  }
+}
 
 export function serveUpgrade(handoff: UpgradeHandoff): WebSocketCarrier {
   const { socket, secWebSocketKey, head, hub, auth } = handoff

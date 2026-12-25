@@ -18,6 +18,7 @@ import { pushEventOfTurnEnd } from './push.ts'
 import type { ListedQuestion, QuestionAnswerItem, QuestionClaims, QuestionListPayload } from './questions.ts'
 import { resumeSessionQueue } from './queue-resume.ts'
 import type { TurnEndQuietGate } from './turn-end-quiet.ts'
+import { CAP_TRANSPORT_P2P, type HostTransportFace } from './transport.ts'
 import { uiEventFits, uiEventOf } from './ui.ts'
 import type { ListedCard, UiCards, UiListPayload } from './ui.ts'
 import {
@@ -172,6 +173,7 @@ export interface BridgeConnectionOptions {
   readonly liveActivity?: LiveActivityNotifier
   readonly turnEndQuiet?: TurnEndQuietGate
   readonly relay?: RelayTierFace
+  readonly hostTransport?: HostTransportFace
   readonly onPushRegistered?: () => void
   readonly onDeviceEnrolled?: () => void
 }
@@ -985,6 +987,7 @@ export class BridgeConnection {
 
 
     if (this.#options.relay !== undefined) capabilities.push(CAP_RELAY_TIER)
+    if (this.#options.hostTransport?.available() === true && !capabilities.includes(CAP_TRANSPORT_P2P)) capabilities.push(CAP_TRANSPORT_P2P)
     for (const capability of this.#options.extensions?.capabilities() ?? []) {
       if (!capabilities.includes(capability)) capabilities.push(capability)
     }
@@ -1004,6 +1007,9 @@ export class BridgeConnection {
 
 
     const relayOrigin = this.#options.relay?.origin()
+    const transport = this.paired && this.#options.hostTransport?.available() === true
+      ? this.#options.hostTransport.bundle()
+      : undefined
     return {
       ok: true,
       r: {
@@ -1014,6 +1020,7 @@ export class BridgeConnection {
         resume: 'snapshot',
         auth: this.paired ? 'paired' : 'unpaired',
         ...(relayOrigin === undefined ? {} : { relay: { origin: relayOrigin } }),
+        ...(transport === undefined ? {} : { transport }),
       },
     }
   }
