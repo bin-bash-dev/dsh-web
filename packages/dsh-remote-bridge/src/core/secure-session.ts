@@ -62,7 +62,13 @@ const HKDF_INFO_LABELS = {
 } as const
 
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/
-const FORBIDDEN_DEVICE_ID_CHARS_RE = /[\s\u0000-\u001f\u007f-\u009f]/u
+function hasForbiddenDeviceIdChars(value: string): boolean {
+  for (const char of value) {
+    const code = char.codePointAt(0) ?? 0
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f) || char.trim() === '') return true
+  }
+  return false
+}
 const strictUtf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 
 export type SecureSessionErrorCode =
@@ -308,7 +314,7 @@ function validateDeviceIdBytes(bytes: Uint8Array): Buffer {
   } catch {
     return fail('invalid_device_id', 'deviceId is not strict UTF-8')
   }
-  if (!Buffer.from(text, 'utf8').equals(copy) || FORBIDDEN_DEVICE_ID_CHARS_RE.test(text)) {
+  if (!Buffer.from(text, 'utf8').equals(copy) || hasForbiddenDeviceIdChars(text)) {
     fail('invalid_device_id', 'deviceId contains whitespace or control characters')
   }
   return copy

@@ -41,7 +41,6 @@ import { FakeGateway, settle } from './support/harness.ts'
 
 const WS_KEY = 'dGhlIHNhbXBsZSBub25jZQ=='
 const LEASE_SECRET_MARKER = 'LEASE_SECRET_MUST_NOT_LEAK_9f8e7d6c'
-const LEASE_ID_MARKER = 'leasemarker01'
 
 interface ServerWsMessage {
   readonly opcode: number
@@ -399,7 +398,7 @@ async function makeEnv(options: { readonly now?: () => number } = {}): Promise<E
       rendezvousState.putCount += 1
       const custom = new Headers(init.headers).get('x-rendezvous-read-token')
       rendezvousState.lastPutCustomToken = custom ?? undefined
-      const nextToken = custom ?? (`issued_read_token_${String(++tokenCounter.value)}` + '_').padEnd(43, 'A').slice(0, 43)
+      const nextToken = custom ?? `issued_read_token_${String(++tokenCounter.value)}`.padEnd(43, 'A').slice(0, 43)
       if (!/^[A-Za-z0-9_-]{32,86}$/.test(nextToken)) throw new Error('bad fixture token')
       rendezvousState.lastReadToken = nextToken
       return new Response(JSON.stringify({ ok: true, readToken: nextToken, readTokenExpiresAt: (options.now?.() ?? Date.now()) + 24 * 60 * 60 * 1000 }), { status: 200 })

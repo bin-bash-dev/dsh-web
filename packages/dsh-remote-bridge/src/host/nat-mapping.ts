@@ -256,7 +256,7 @@ export function parseIgdControlFromDescription(xml: string, descriptionUrl: stri
       services.push({
         serviceType,
         controlUrl: url.toString(),
-        priority: /:2$/i.test(serviceType) ? 2 : 1,
+        priority: serviceType.endsWith(':2') ? 2 : 1,
       })
     } catch {
       // Ignore malformed control URLs from this device description.

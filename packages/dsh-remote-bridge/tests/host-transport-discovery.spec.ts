@@ -1,4 +1,3 @@
-import { generateKeyPairSync } from 'node:crypto'
 import https from 'node:https'
 import { existsSync, lstatSync, mkdtempSync, readdirSync, unlinkSync, rmdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'

@@ -135,10 +135,6 @@ function encodeRr(name: string, type: number, rrClass: number, ttl: number, rdat
   return Buffer.concat([encodeDnsName(name), header, rdata])
 }
 
-function encodePtr(name: string, target: string, ttl: number): Buffer {
-  return encodeRr(name, TYPE_PTR, CLASS_IN, ttl, encodeDnsName(target))
-}
-
 interface MdnsAnswerRecord {
   readonly name: string
   readonly type: number

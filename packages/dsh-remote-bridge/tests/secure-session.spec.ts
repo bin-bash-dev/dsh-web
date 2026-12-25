@@ -1,8 +1,6 @@
 import {
   createCipheriv,
-  createECDH,
   createHash,
-  createHmac,
   createPrivateKey,
   createPublicKey,
   randomBytes,
@@ -35,7 +33,6 @@ import {
   isValidP256UncompressedPoint,
   p256PublicPointFromScalar,
   p256SpkiBase64UrlFromScalar,
-  parseFlight1,
   parseFlight2,
   parseFlight3,
   secureRecordNonce,

@@ -150,7 +150,7 @@ export class BoundedSerialSendQueue {
         this.#inFlightFrames += 1
         this.#inFlightBytes += item.bytes
         let settled = false
-        const onWritten = (error?: Error | null): void => {
+        const onWritten = (): void => {
           if (settled) return
           settled = true
           if (this.#closed) return
