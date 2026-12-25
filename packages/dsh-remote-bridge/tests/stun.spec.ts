@@ -274,7 +274,7 @@ describe('STUN wire codec (framing, XOR-MAPPED-ADDRESS, FINGERPRINT)', () => {
     expect(decodeXorMappedAddress(encodeXorMappedAddress({ address: '2001:db8::1', port: 80 }, tx).subarray(0, 19), tx)).toBeUndefined()
 
     const oddValue = Buffer.from([0xde, 0xad, 0xbe])
-    const packet = frameStun(STUN_BINDING_REQUEST, tx, tlv(0x8055, oddValue))
+    const packet = frameStun(STUN_BINDING_REQUEST, tx, tlv(0x8055, oddValue), 'none')
     const parsed = parseStunMessage(packet)
     expect(parsed?.attributes).toHaveLength(1)
     expect(parsed?.attributes[0]?.type).toBe(0x8055)
@@ -404,6 +404,7 @@ describe('real loopback UDP Binding and SharedUdpSocket demultiplexing', () => {
     expect(result.mappedAddress).toEqual({ address: '127.0.0.1', port: 4444, family: 'ipv4' })
     expect(result.source.port).toBe(serverPort)
     expect(result.source.port).not.toBe(roguePort)
+    await waitFor(() => client.stats().stunResponsesUnmatched === 3)
     expect(client.stats().stunResponsesMatched).toBe(1)
     expect(client.stats().stunResponsesUnmatched).toBe(3)
   })

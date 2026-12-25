@@ -321,6 +321,9 @@ describe('NatMappingManager UPnP IGD (fake HTTP + fake SSDP only)', () => {
 
       await manager.revoke(lease)
       expect(upnp.soapActions).toContain('DeletePortMapping')
+      const deleteBody = upnp.inputs.find((input) => input.headers.SOAPAction?.includes('DeletePortMapping'))?.body ?? ''
+      expect(deleteBody).toContain('<NewExternalPort>8080</NewExternalPort>')
+      expect(deleteBody).not.toContain('NewInternalClient')
       expect(manager.activeLeases()).toEqual([])
       expect(manager.publishableEndpoint(lease)).toBeNull()
       expect(udp.closedCount).toBe(udp.sockets.length)

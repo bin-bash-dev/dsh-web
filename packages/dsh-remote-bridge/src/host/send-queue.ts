@@ -117,10 +117,12 @@ export class BoundedSerialSendQueue {
   }
 
   #wouldExceedHard(bytes: number): boolean {
-    if (this.#queuedFrames >= this.#hardFrames) return true
-    if (this.#queuedBytes >= this.#hardBytes) return true
-    if (this.#queuedBytes + bytes <= this.#hardBytes) return false
-    const pipeEmpty = this.#queuedFrames === 0 && this.#inFlightFrames === 0
+    const outstandingFrames = this.#queuedFrames + this.#inFlightFrames
+    const bufferedBytes = this.bufferedBytes
+    if (outstandingFrames >= this.#hardFrames) return true
+    if (bufferedBytes >= this.#hardBytes) return true
+    if (bufferedBytes + bytes <= this.#hardBytes) return false
+    const pipeEmpty = outstandingFrames === 0
     return !(pipeEmpty && bytes <= SEND_QUEUE_SINGLE_FRAME_MAX_BYTES)
   }
 

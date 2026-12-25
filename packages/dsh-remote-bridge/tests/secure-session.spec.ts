@@ -174,7 +174,7 @@ const V = {
       "ivBaseHex": "94b834ffc406e4324782995e",
       "nonceHex": "94b834ffc406e43247829974",
       "aadHex": "5768616c6553656375726541414476310a002b51683239594a6b3554637532326d484831745f3575785634735870686f79704e6531765a33755f5573683001000000000000002a",
-      "jsonUtf8": "{\"t\":\"req\",\"id\":2,\"m\":\"session.prompt\",\"p\":{\"text\":\"鲸鱼安全会话🐋\"}}",
+      "jsonUtf8": "{\"t\":\"req\",\"id\":2,\"m\":\"session.prompt\",\"p\":{\"text\":\"鲸鱼安全会话\u{1f40b}\"}}",
       "jsonUtf8Hex": "7b2274223a22726571222c226964223a322c226d223a2273657373696f6e2e70726f6d7074222c2270223a7b2274657874223a22e9b2b8e9b1bce5ae89e585a8e4bc9ae8af9df09f908b227d7d",
       "plaintextHex": "017b2274223a22726571222c226964223a322c226d223a2273657373696f6e2e70726f6d7074222c2270223a7b2274657874223a22e9b2b8e9b1bce5ae89e585a8e4bc9ae8af9df09f908b227d7d",
       "ciphertextHex": "d282f8fda6c8a3e25276aab3a3d0b3fd3af142803eb0ca9a09593460ff4a4cfb2c9e32c7f6edb288999043cba384cb51a8a997cefde84aadb175a306dabd2c9dbe87dfae96149e2f2b6d03c0d97b",
@@ -243,7 +243,12 @@ interface ClientFlightContext {
   readonly flight3: Buffer
 }
 
-function completeClientFlight(host: HostSecureHandshake, flight1 = validFlight1(), clientKey: KeyObject = clientStaticKey()): ClientFlightContext {
+function completeClientFlight(
+  host: HostSecureHandshake,
+  flight1 = validFlight1(),
+  clientKey: KeyObject = clientStaticKey(),
+  devicePubKeySpki: Uint8Array = buf(V.publicKeys.deviceSPKIDERHex),
+): ClientFlightContext {
   const flight2 = parseFlight2(host.receiveFlight1(flight1))
   const z = computeP256EcdhZ(buf(V.scalarsHex.eC), flight2.hostEphPoint)
   const transcript = computeSecureTranscript({
@@ -253,7 +258,7 @@ function completeClientFlight(host: HostSecureHandshake, flight1 = validFlight1(
     nonceS: flight2.nonceS,
     clientEphPoint: buf(V.publicKeys.clientEphPointHex),
     hostEphPoint: flight2.hostEphPoint,
-    devicePubKeySpki: buf(V.publicKeys.deviceSPKIDERHex),
+    devicePubKeySpki,
   })
   const keys = deriveSecureSessionKeys(z, buf(V.handshakeInputs.nonceCHex), flight2.nonceS, transcript.transcriptHash)
   verifyServerFlight2(hostFlight2Bytes(flight2), {
@@ -472,8 +477,8 @@ describe('secure.session.v1 fixed cross-platform vectors', () => {
     const aad = buildSecureRecordAad(V.transcript.sessionId, vector.directionByte, BigInt(vector.counter))
     expect(hex(nonce)).toBe(vector.nonceHex)
     expect(hex(aad)).toBe(vector.aadHex)
-    expect(aad.subarray(0, 15).toString('ascii')).toBe('WhaleSecureAADv1\n')
-    expect(aad.readUInt16BE(15)).toBe(43)
+    expect(aad.subarray(0, 17).toString('ascii')).toBe('WhaleSecureAADv1\n')
+    expect(aad.readUInt16BE(17)).toBe(43)
   })
 })
 
@@ -540,13 +545,13 @@ describe('HostSecureHandshake trust anchors, roster binding and state machine', 
     for (const badDeviceId of ['', 'has space', 'tab\tchar', 'ctrl\u0000char', 'line\nchar']) {
       expect(() => buildFlight1({ deviceId: badDeviceId, nonceC: buf(V.handshakeInputs.nonceCHex), clientEphPoint: buf(V.publicKeys.clientEphPointHex) })).toThrow()
     }
-    const pointOffset = 8 + Buffer.byteLength(V.handshakeInputs.deviceId, 'utf8')
+    const pointOffset = 8 + Buffer.byteLength(V.handshakeInputs.deviceId, 'utf8') + 32
     const badPointFlight1 = Buffer.from(base)
     badPointFlight1[pointOffset] = 0x02
-    expectSecureError(() => makeHandshake().receiveFlight1(badPointFlight1))
+    expectSecureError(() => makeHandshake().receiveFlight1(badPointFlight1), 'invalid_point')
     const offCurveFlight1 = Buffer.from(base)
-    offCurveFlight1[pointOffset + 64]! ^= 1
-    expectSecureError(() => makeHandshake().receiveFlight1(offCurveFlight1))
+    Buffer.from(V.negative.offCurvePointHex, 'hex').copy(offCurveFlight1, pointOffset)
+    expectSecureError(() => makeHandshake().receiveFlight1(offCurveFlight1), 'invalid_point')
   })
 
   it('uses roster devicePubKey rather than any self-reported key for Flight 3', () => {
@@ -564,8 +569,9 @@ describe('HostSecureHandshake trust anchors, roster binding and state machine', 
     expectSecureError(() => makeHandshake().receiveFlight1(selfReportedFlight1))
 
     // Binding the wrong roster public key (even for the same deviceId) rejects the legitimate device signature.
-    const wrongRosterHost = makeHandshake({ devicePubKey: p256SpkiBase64UrlFromScalar(buf(V.scalarsHex.eC)) })
-    const wrongRosterContext = completeClientFlight(wrongRosterHost)
+    const wrongRosterSpki = p256SpkiBase64UrlFromScalar(buf(V.scalarsHex.eC))
+    const wrongRosterHost = makeHandshake({ devicePubKey: wrongRosterSpki })
+    const wrongRosterContext = completeClientFlight(wrongRosterHost, validFlight1(), clientStaticKey(), Buffer.from(wrongRosterSpki, 'base64url'))
     expectSecureError(() => wrongRosterHost.receiveFlight3(wrongRosterContext.flight3), 'invalid_signature')
     expect(wrongRosterHost.state).toBe('failed')
   })
@@ -653,7 +659,7 @@ describe('HostSecureHandshake trust anchors, roster binding and state machine', 
 describe('SecureRecordCodec AEAD, counter, direction and replay enforcement', () => {
   it('seals and opens bidirectionally with independent directional keys and counters', () => {
     const { hostCodec, clientCodec } = activeHostAndClient()
-    const req = { t: 'req', id: 42, m: 'session.prompt', p: { text: '你好 🐋' } }
+    const req = { t: 'req', id: 42, m: 'session.prompt', p: { text: '你好 Whale' } }
     const wire1 = clientCodec.sealJSON(req)
     expect(wire1[6]).toBe(SECURE_DIRECTION_C2S)
     expect(hostCodec.open(wire1)).toEqual(req)

@@ -764,6 +764,7 @@ export class NatMappingManager {
     transportProtocol: MappingTransportProtocol
     lifetimeSeconds: number
     protocols: NatMappingProtocol[]
+    internalAddress?: string
   } {
     const internalPort = assertPort(request.internalPort, 'internalPort')
     const externalPort = assertPort(request.externalPort ?? internalPort, 'externalPort')
@@ -771,7 +772,8 @@ export class NatMappingManager {
     if (transportProtocol !== 'TCP' && transportProtocol !== 'UDP') {
       throw new NatMappingError('INVALID_TRANSPORT', `Unsupported mapping transport ${String(transportProtocol)}`)
     }
-    if (request.internalAddress !== undefined && !normalizeIpv4(request.internalAddress)) {
+    const internalAddress = request.internalAddress === undefined ? undefined : normalizeIpv4(request.internalAddress)
+    if (request.internalAddress !== undefined && internalAddress === undefined) {
       throw new NatMappingError('INVALID_ADDRESS', `internalAddress must be IPv4, got ${request.internalAddress}`)
     }
     const requested = request.protocols
@@ -784,6 +786,7 @@ export class NatMappingManager {
       transportProtocol,
       lifetimeSeconds: assertLifetime(request.lifetimeSeconds ?? this.opts.defaultLifetimeSeconds),
       protocols,
+      ...(internalAddress !== undefined ? { internalAddress } : {}),
     }
   }
 

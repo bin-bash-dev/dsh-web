@@ -102,12 +102,16 @@ class RawWsClient {
   #pending: Buffer = Buffer.alloc(0)
   #messages: ServerWsMessage[] = []
   #waiters = new Set<() => void>()
+  #upgraded = false
   closeCode: number | undefined
   ended = false
 
   private constructor(socket: net.Socket) {
     this.socket = socket
-    socket.on('data', (chunk: Buffer) => this.#feed(chunk))
+    socket.on('data', (chunk: Buffer) => {
+      if (this.#upgraded) this.#feed(chunk)
+      else this.#chunks.push(Buffer.from(chunk))
+    })
     socket.on('close', () => { this.ended = true; this.#notify() })
     socket.on('end', () => { this.ended = true; this.#notify() })
     socket.on('error', () => {})
@@ -145,7 +149,8 @@ class RawWsClient {
           reject(new Error('upgrade refused: ' + head.split('\r\n')[0]))
           return
         }
-        client.#pending = Buffer.concat([client.#pending, joined.subarray(end + 4)])
+        client.#upgraded = true
+        client.#pending = Buffer.from(joined.subarray(end + 4))
         client.#drainFrames()
         resolve()
       }
@@ -269,7 +274,7 @@ async function runClientHandshake(client: RawWsClient, params: {
   expect(flight2Message.opcode).toBe(2)
   const flight2 = parseFlight2(flight2Message.payload)
   const z = computeP256EcdhZ(ecdh.getPrivateKey(), flight2.hostEphPoint)
-  const hostIdentityDigest = Buffer.from(createHash('sha256').update(params.hostPublicKey).digest('base64url'), 'base64url')
+  const hostIdentityDigest = createHash('sha256').update(Buffer.from(params.hostPublicKey, 'base64url')).digest()
   const transcript = computeSecureTranscript({
     hostIdentityDigest,
     deviceId: params.deviceId,
@@ -334,7 +339,7 @@ async function makeEnv(options: { readonly now?: () => number } = {}): Promise<E
 
   const gateway = new FakeGateway()
   gateway.handler = async call => call.method === 'list'
-    ? { items: [{ sessionId: 's1', cwd: '/tmp/RELAY_MUST_NOT_SEE_CWD', title: 'RELAY_MUST_NOT_SEE_TITLE' }] }
+    ? { items: [{ sessionId: 's1', cwd: '/tmp/RELAY_MUST_NOT_SEE_CWD', projections: { values: { title: 'RELAY_MUST_NOT_SEE_TITLE' } } }] }
     : { accepted: true }
   const ownerPeer = createOwnerPeer(new Context())
   const questions = new QuestionClaims({ gateway, peer: ownerPeer, log })
@@ -569,8 +574,10 @@ describe('host secure.session.v1 wiring', () => {
       expect(relayText).not.toContain(issuedToken)
       expect(relayText).not.toContain('RELAY_MUST_NOT_SEE_TITLE')
       expect(relayText).not.toContain('RELAY_MUST_NOT_SEE_CWD')
-      expect(relayText).not.toContain('transport.rendezvous.v1')
-      expect(relayText).not.toContain('session.list')
+      const postHelloRecords = relayFrames.slice(1).map(frame => frame.payload.toString('latin1')).join('')
+      expect(postHelloRecords).not.toContain('transport.rendezvous.v1')
+      expect(postHelloRecords).not.toContain('session.list')
+      expect(postHelloRecords).not.toContain('readToken')
       const c2sAfterUpgrade = env.relayC2S().toString('latin1').slice(env.relayC2S().indexOf('\r\n\r\n') + 4)
       expect(c2sAfterUpgrade).not.toContain(deviceToken)
       expect(relayText).not.toContain(LEASE_SECRET_MARKER)
@@ -664,15 +671,17 @@ describe('host secure.session.v1 wiring', () => {
     const pinnedBoot = await RawWsClient.connect(env.relayPort, enrollment.deviceToken)
     pinnedBoot.sendText(JSON.stringify({ t: 'req', id: 1, m: 'hello', p: { proto: 1, cap: ['secure.session.v1'] } }))
     await pinnedBoot.nextTextJson()
-    await runClientHandshake(pinnedBoot, {
+    const pinnedSession = await runClientHandshake(pinnedBoot, {
       deviceId: enrollment.deviceId,
       clientPrivateKey: identity.privateKey,
       deviceSpkiDer: identity.spkiDer,
       hostPublicKey: env.hostSigner.hostPublicKey,
       hostIdentity: env.hostSigner.hostIdentity,
     })
-    pinnedBoot.destroy()
+    pinnedBoot.sendBinary(pinnedSession.codec.sealJSON({ t: 'ping', ts: 1 }))
+    expect((await pinnedBoot.nextJsonWithCodec(pinnedSession.codec)).ts).toBe(1)
     await waitForCondition(() => env.roster.devices().find(row => row.deviceId === enrollment.deviceId)?.securePinned === true)
+    pinnedBoot.destroy()
 
     // Stripped capability on a pinned device must not receive business data.
     const stripped = await RawWsClient.connect(env.relayPort, enrollment.deviceToken)

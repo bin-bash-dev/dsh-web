@@ -539,6 +539,11 @@ export class SharedUdpSocket {
       const message = parseStunMessage(packet)
       if (message === undefined) {
         this.#stats.invalidStunDropped++
+        const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength)
+        if ((view.getUint16(0) & 0x0100) !== 0) {
+          const txKey = Buffer.from(packet.subarray(8, 20)).toString('hex')
+          if (this.#stunPending.has(txKey)) this.#stats.stunResponsesUnmatched++
+        }
         return
       }
       if (message.type === STUN_BINDING_REQUEST) {
@@ -943,11 +948,6 @@ export class UdpPunchCoordinator {
     const generation = this.#generation
     if (options?.signal?.aborted) return this.#cancelledResult(generation, target, targetAddress, 'signal')
 
-    await this.bind()
-    if (this.#closed || generation !== this.#generation) {
-      return this.#cancelledResult(generation, target, targetAddress, this.#closed ? 'closed' : 'generation-cancelled')
-    }
-
     const key = endpointKey(targetAddress, targetPort)
     const existing = this.#attempts.get(key)
     if (existing !== undefined && !existing.settled) return existing.promise
@@ -1012,6 +1012,23 @@ export class UdpPunchCoordinator {
     }, timeoutMs)
     unrefTimer(attempt.deadlineTimer)
 
+    try {
+      await this.bind()
+    } catch (error) {
+      if (attempt.settled) return attempt.promise
+      this.#removeAttempt(attempt)
+      attempt.settled = true
+      throw error
+    }
+    if (this.#closed || generation !== this.#generation) {
+      if (!attempt.settled) {
+        this.#removeAttempt(attempt)
+        attempt.settled = true
+        attempt.resolve(this.#resultForCancelled(attempt, this.#closed ? 'closed' : 'generation-cancelled'))
+      }
+    }
+    if (attempt.settled) return attempt.promise
+
     const sendRound = (): void => {
       if (attempt.settled || this.#closed || attempt.generation !== this.#generation) return
       const packet = encodePunchPacket('check', attempt.cookie)
@@ -1024,7 +1041,7 @@ export class UdpPunchCoordinator {
   }
 
   cancel(target: UdpPunchTarget): boolean {
-    const key = endpointKey(target.address, target.port)
+    const key = endpointKey(normalizeStunIp(target.address), target.port)
     let changed = false
     const attempt = this.#attempts.get(key)
     if (attempt !== undefined && !attempt.settled) {
