@@ -1,11 +1,11 @@
 import { generateKeyPairSync } from 'node:crypto'
 import https from 'node:https'
-import { mkdtempSync, readdirSync, unlinkSync, rmdirSync } from 'node:fs'
+import { existsSync, lstatSync, mkdtempSync, readdirSync, unlinkSync, rmdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { NetworkInterfaceInfo } from 'node:os'
 import net from 'node:net'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DeviceRoster } from '../src/core/devices.ts'
 import { CAP_TRANSPORT_P2P } from '../src/core/transport.ts'
 import { HostTransportGateway } from '../src/host/host-transport.ts'
@@ -22,8 +22,15 @@ afterEach(async () => { for (const fn of cleanups.splice(0).reverse()) await fn(
 function tempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-bridge-discovery-'))
   cleanups.push(() => {
-    for (const entry of readdirSync(dir)) unlinkSync(join(dir, entry))
-    rmdirSync(dir)
+    if (!existsSync(dir)) return
+    let hasSubdirectory = false
+    for (const entry of readdirSync(dir)) {
+      const full = join(dir, entry)
+      const stat = lstatSync(full)
+      if (stat.isFile() || stat.isSymbolicLink()) unlinkSync(full)
+      else hasSubdirectory = true
+    }
+    if (!hasSubdirectory && existsSync(dir)) rmdirSync(dir)
   })
   return dir
 }
@@ -64,11 +71,7 @@ function httpsGet(port: number, path: string): Promise<{ status: number; body: s
 }
 
 async function waitFor(check: () => boolean, timeoutMs = 3_000): Promise<void> {
-  const start = Date.now()
-  while (!check()) {
-    if (Date.now() - start > timeoutMs) throw new Error('waitFor timed out')
-    await new Promise(resolve => setTimeout(resolve, 20))
-  }
+  await vi.waitFor(() => { expect(check()).toBe(true) }, { timeout: timeoutMs, interval: 20 })
 }
 
 function makeGateway(overrides: Partial<ConstructorParameters<typeof HostTransportGateway>[0]> & { dir: string }) {
@@ -91,7 +94,8 @@ function makeGateway(overrides: Partial<ConstructorParameters<typeof HostTranspo
 }
 
 describe('HostTransportGateway discovery and NAT integration', () => {
-  it('starts Bonjour after binding the real TCP port and stops it with TTL 0 goodbye', async () => {
+  it('operator starts Bonjour after binding the real TCP port and stops it with TTL 0 goodbye', async () => {
+    // Given a gateway with mDNS enabled on a fake multicast socket
     const socket = new FakeMdnsSocket()
     const dir = tempDir()
     const gateway = makeGateway({
@@ -99,9 +103,11 @@ describe('HostTransportGateway discovery and NAT integration', () => {
       mdns: true,
       mdnsOptions: { createSocket: () => socket, interfaces: fakeInterfaces, announceIntervalMs: 0 },
     })
+    // When the gateway binds its real TCP port and announces Bonjour, then later stops
     const started = await gateway.start()
     expect(started.port).toBeGreaterThan(0)
-    await new Promise(resolve => setTimeout(resolve, 10))
+    await waitFor(() => socket.boundPort === 5353 && socket.sent.length > 0)
+    // Then mDNS bound 5353 and sent an SRV announcement for the bound port before sending a TTL 0 goodbye on stop
     expect(socket.closed).toBe(false)
     expect(socket.boundPort).toBe(5353)
     expect(socket.sent.length).toBeGreaterThan(0)
@@ -131,7 +137,8 @@ describe('HostTransportGateway discovery and NAT integration', () => {
     expect(gateway.bundle()).toBeUndefined()
   })
 
-  it('does not start discovery controllers when the direct TCP port fails to bind', async () => {
+  it('operator does not start discovery controllers when the direct TCP port fails to bind', async () => {
+    // Given a port already held by another TCP listener
     const blocker = net.createServer()
     await new Promise<void>(resolve => blocker.listen(0, '127.0.0.1', () => resolve()))
     cleanups.push(() => new Promise<void>(resolve => blocker.close(() => resolve())))
@@ -146,13 +153,16 @@ describe('HostTransportGateway discovery and NAT integration', () => {
       mdns: true,
       mdnsOptions: { createSocket: () => { mdnsCreated += 1; return socket }, interfaces: fakeInterfaces, announceIntervalMs: 0 },
     })
+    // When the gateway tries to start on the occupied port
     await expect(gateway.start()).rejects.toThrow()
+    // Then no mDNS socket is created and the gateway stays unavailable
     expect(mdnsCreated).toBe(0)
     expect(gateway.available()).toBe(false)
     gateway.stop()
   })
 
-  it('publishes verified NAT wss candidates into bundle and gates the 30s single-use HTTP probe token', async () => {
+  it('operator publishes verified NAT wss candidates into bundle and gates the 30s single-use HTTP probe token', async () => {
+    // Given a TLS gateway with a controllable NAT mapping verifier and fake clock
     const dir = tempDir()
     const tls = selfSignedP256Cert()
     let fakeNow = Date.now()
@@ -188,8 +198,10 @@ describe('HostTransportGateway discovery and NAT integration', () => {
         },
       },
     })
+    // When NAT reachability verification runs and probe tokens are consumed, replayed and expired
     await gateway.start()
     await waitFor(() => gateway.bundle()?.candidates.some(c => c.origin === 'wss://203.0.113.77:39443') === true)
+    // Then verified NAT wss candidates enter the signed bundle and tokens are single-use and expire after 30s
     const withNat = gateway.bundle()!
     expect(withNat.capabilities).toEqual([CAP_TRANSPORT_P2P])
     expect(withNat.candidates.some(c => c.origin === 'wss://203.0.113.77:39443' && c.tier === 1)).toBe(true)
@@ -228,7 +240,8 @@ describe('HostTransportGateway discovery and NAT integration', () => {
     gateway.stop()
   })
 
-  it('never publishes NAT candidates on plaintext ws and never announces unverified UDP punch capabilities', async () => {
+  it('operator never publishes NAT candidates on plaintext ws and never announces unverified UDP punch capabilities', async () => {
+    // Given a plaintext ws gateway with a NAT manager and a failing STUN coordinator
     let closeCalls = 0
     const udpCoordinator = {
       async discoverMapping() { throw new Error('STUN blocked') },
@@ -253,8 +266,10 @@ describe('HostTransportGateway discovery and NAT integration', () => {
         createCoordinator: () => udpCoordinator,
       },
     })
+    // When started until the UDP probe records its failure and then stopped
     await gateway.start()
     await waitFor(() => gateway.udpDiagnosticsSnapshot()?.lastError !== undefined)
+    // Then the bundle stays plaintext tcp-only without NAT candidates and closes UDP once without advertising punch
     const bundle = gateway.bundle()!
     expect(bundle.capabilities).toEqual([CAP_TRANSPORT_P2P])
     expect(bundle.candidates.every(c => c.transport === 'tcp' && c.origin.startsWith('ws://'))).toBe(true)

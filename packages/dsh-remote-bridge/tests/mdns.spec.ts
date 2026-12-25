@@ -30,6 +30,7 @@ class FakeMdnsSocket implements MdnsSocket {
   private bindCallback: (() => void) | undefined
   private readonly messageListeners: Array<(msg: Buffer, rinfo: MdnsRemoteInfo) => void> = []
   private readonly errorListeners: Array<(error: Error) => void> = []
+  private readonly packetWaiters: Array<() => void> = []
 
   on(event: 'message' | 'error', listener: ((msg: Buffer, rinfo: MdnsRemoteInfo) => void) | ((error: Error) => void)): void {
     if (event === 'message') this.messageListeners.push(listener as (msg: Buffer, rinfo: MdnsRemoteInfo) => void)
@@ -50,7 +51,12 @@ class FakeMdnsSocket implements MdnsSocket {
   dropMembership(multicastAddress: string): void { this.droppedMemberships.push(multicastAddress) }
   send(msg: Uint8Array, port: number, address: string, callback?: (error: Error | null) => void): void {
     this.sent.push({ msg: Buffer.from(msg), port, address })
+    for (const resolve of this.packetWaiters.splice(0)) resolve()
     callback?.(null)
+  }
+  waitForPacket(): Promise<void> {
+    if (this.sent.length > 0) return Promise.resolve()
+    return new Promise(resolve => this.packetWaiters.push(resolve))
   }
   close(callback?: () => void): void { this.closed = true; callback?.() }
   emitMessage(msg: Buffer, rinfo: MdnsRemoteInfo): void { for (const fn of [...this.messageListeners]) fn(msg, rinfo) }
@@ -95,7 +101,10 @@ function parseAnswerRrs(packet: Buffer): ParsedRr[] {
 }
 
 describe('mDNS Bonjour responder', () => {
-  it('uses the IANA mDNS port 5353 and filters TXT hints to valid base64url identities', () => {
+  it('operator mDNS responder uses the IANA mDNS port 5353 and filters TXT hints to valid base64url identities', () => {
+    // Given valid and malformed TXT hint identities
+    // When Bonjour TXT entries and DNS TXT payloads are built and decoded
+    // Then only valid base64url hints survive and round-trip
     expect(MDNS_DEFAULT_PORT).toBe(5353)
     expect(buildBonjourTxtEntries({ hostIdentity: 'a'.repeat(43), bootId: 'B'.repeat(22), version: '1' })).toEqual([
       'hostIdentity=' + 'a'.repeat(43),
@@ -107,9 +116,12 @@ describe('mDNS Bonjour responder', () => {
     expect(decodeTxtData(encodeTxtData(['a=1', 'b=two']))).toEqual(['a=1', 'b=two'])
   })
 
-  it('parses compressed DNS names, QU questions, and refuses non-query opcodes or bad pointers', () => {
+  it('operator mDNS responder parses compressed DNS names, QU questions, and refuses non-query opcodes or bad pointers', () => {
+    // Given DNS query packets with compression pointers, QU flag, bad opcode, and self-pointer
     const name = '_whale-remote._tcp.local'
+    // When each query is parsed
     const single = queryPacket(name, 12, true)
+    // Then valid questions decode and malformed opcodes or pointers are rejected
     expect(parseMdnsQuery(single)).toEqual({ isQuery: true, questions: [{ name, type: 12, qu: true }], knownAnswers: new Set() })
     const second = Buffer.concat([queryPacket(name, 12, false), queryPacket(name, 33, false, true).subarray(12)])
     second.writeUInt16BE(2, 4)
@@ -120,7 +132,10 @@ describe('mDNS Bonjour responder', () => {
     expect(parseMdnsQuery(selfPointer)).toBeUndefined()
   })
 
-  it('gates advertisable addresses against wildcard, link-local, multicast, and loopback by default', () => {
+  it('operator mDNS responder gates advertisable addresses against wildcard, link-local, multicast, and loopback by default', () => {
+    // Given global, wildcard, loopback, link-local, and multicast addresses
+    // When advertisable filtering runs by default and with allowLoopback
+    // Then only publishable addresses pass default gating
     expect(isMdnsAdvertisableAddress('192.168.1.20')).toBe(true)
     expect(isMdnsAdvertisableAddress('2001:db8::20')).toBe(true)
     for (const bad of ['0.0.0.0', '::', '127.0.0.1', '::1', '169.254.1.2', '224.0.0.251', 'fe80::1', 'ff02::1', 'fe80::1%eth0']) {
@@ -129,17 +144,21 @@ describe('mDNS Bonjour responder', () => {
     expect(isMdnsAdvertisableAddress('127.0.0.1', true)).toBe(true)
   })
 
-  it('does not open a multicast socket before a real port and a publishable address exist', () => {
+  it('operator mDNS responder does not open a multicast socket before a real port and a publishable address exist', () => {
+    // Given a responder with port 0 and another bound only to loopback interfaces
     const factory = vi.fn(() => new FakeMdnsSocket())
     const zeroPort = new MdnsResponder({ port: 0, createSocket: factory })
+    // When both responders try to start
     expect(() => zeroPort.start()).toThrow(RangeError)
     const loopbackOnly = new MdnsResponder({ port: 4400, interfaces: () => interfacesWith('127.0.0.1'), createSocket: factory })
+    // Then neither opens a multicast socket
     expect(loopbackOnly.start()).toBe(false)
     expect(loopbackOnly.running).toBe(false)
     expect(factory).not.toHaveBeenCalled()
   })
 
-  it('binds on start, answers PTR queries with SRV/TXT/A records on the real port, and stops cleanly', async () => {
+  it('operator mDNS responder binds on start, answers PTR queries with SRV/TXT/A records on the real port, and stops cleanly', async () => {
+    // Given a fake multicast socket on a host with a publishable IPv4 interface
     const socket = new FakeMdnsSocket()
     const responder = new MdnsResponder({
       port: 45231,
@@ -149,9 +168,11 @@ describe('mDNS Bonjour responder', () => {
       createSocket: () => socket,
       announceIntervalMs: 0,
     })
+    // When the responder starts and finishes its initial announcement
     expect(responder.start()).toBe(true)
     expect(responder.start()).toBe(true)
-    await new Promise(resolve => setTimeout(resolve, 0))
+    await socket.waitForPacket()
+    // Then it bound to mDNS port 5353, joined the multicast group, and announced SRV/TXT/A records
     expect(socket.bindArgs).toEqual({ port: 5353, address: '0.0.0.0' })
     expect(socket.memberships).toEqual([MDNS_MULTICAST_ADDRESS])
     expect(socket.sent.length).toBeGreaterThan(0)
@@ -161,22 +182,26 @@ describe('mDNS Bonjour responder', () => {
     expect(srv?.rdata.readUInt16BE(4)).toBe(45231)
     expect(srv?.ttl).toBe(MDNS_RECORD_TTL_SECONDS)
     const txt = rrs.find(rr => rr.type === 16)
-    expect(txt).toBeDefined()
+    expect(txt?.ttl).toBe(MDNS_RECORD_TTL_SECONDS)
     expect(decodeTxtData(txt!.rdata)).toContain('hostIdentity=' + 'h'.repeat(43))
     const a = rrs.find(rr => rr.type === 1)
     expect([...a!.rdata]).toEqual([192, 168, 31, 50])
 
+    // When a PTR query arrives from a unicast port and an unrelated query follows
     socket.sent.length = 0
     const answered = responder.handleQuery(queryPacket(MDNS_SERVICE_FQDN, 12), { address: '192.168.31.99', port: 62000 })
+    // Then the matching query is answered unicast and the unrelated one ignored
     expect(answered).toBe(true)
     expect(socket.sent[0]?.port).toBe(62000)
     expect(socket.sent[0]?.address).toBe('192.168.31.99')
     expect(responder.handleQuery(queryPacket('unrelated.local', 255), { address: '192.168.31.99', port: 5353 })).toBe(false)
     expect(MDNS_META_SERVICE_FQDN.endsWith('.local')).toBe(true)
 
+    // When the responder is stopped twice
     socket.sent.length = 0
     responder.stop()
     responder.stop()
+    // Then it closes the socket, drops membership, and sends TTL-0 goodbye records
     expect(responder.running).toBe(false)
     expect(socket.closed).toBe(true)
     expect(socket.listenerCount()).toBe(0)
@@ -187,24 +212,30 @@ describe('mDNS Bonjour responder', () => {
     expect(responder.handleQuery(queryPacket(MDNS_SERVICE_FQDN, 12), { address: '192.168.31.99', port: 5353 })).toBe(false)
   })
 
-  it('cleans up the socket when bind fails asynchronously via socket error or when stopped before bind completes', async () => {
+  it('operator mDNS responder cleans up the socket when bind fails asynchronously via socket error or when stopped before bind completes', async () => {
+    // Given a socket that fails before bind completes
     const failed = new FakeMdnsSocket()
     failed.autoBind = false
     const responder = new MdnsResponder({ port: 4401, addresses: ['192.168.1.5'], createSocket: () => failed, announceIntervalMs: 0 })
     expect(responder.start()).toBe(true)
     expect(responder.running).toBe(true)
+    // When an EADDRINUSE error arrives before bind completes
     failed.emitError(new Error('EADDRINUSE'))
+    // Then the responder stops and closes the failed socket
     expect(responder.running).toBe(false)
     expect(failed.closed).toBe(true)
     expect(failed.listenerCount()).toBe(0)
 
+    // Given a second socket whose bind callback arrives after stop
     const pending = new FakeMdnsSocket()
     pending.autoBind = false
     const cancelled = new MdnsResponder({ port: 4402, addresses: ['192.168.1.5'], createSocket: () => pending, announceIntervalMs: 0 })
     expect(cancelled.start()).toBe(true)
     cancelled.stop()
+    // When the late bind callback fires
     pending.triggerBind()
-    await new Promise(resolve => setTimeout(resolve, 5))
+    await Promise.resolve()
+    // Then the cancelled responder stays stopped with no membership or traffic
     expect(cancelled.running).toBe(false)
     expect(pending.sent).toHaveLength(0)
     expect(pending.memberships).toHaveLength(0)

@@ -2,10 +2,10 @@ import { createECDH, createHash, sign as cryptoSign, generateKeyPairSync, random
 import http from 'node:http'
 import net from 'node:net'
 import type { Duplex } from 'node:stream'
-import { existsSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync } from 'node:fs'
+import { existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { BridgeHub } from '../src/core/hub.ts'
 import type { BridgeTransport } from '../src/core/connection.ts'
@@ -95,6 +95,8 @@ function parseUnmaskedServerFrames(buffer: Buffer): { frames: ServerWsMessage[];
   return { frames, rest: Buffer.from(buffer.subarray(offset)) }
 }
 
+const liveClients = new Set<RawWsClient>()
+
 class RawWsClient {
   readonly socket: net.Socket
   readonly sentFrames: ServerWsMessage[] = []
@@ -112,7 +114,7 @@ class RawWsClient {
       if (this.#upgraded) this.#feed(chunk)
       else this.#chunks.push(Buffer.from(chunk))
     })
-    socket.on('close', () => { this.ended = true; this.#notify() })
+    socket.on('close', () => { liveClients.delete(this); this.ended = true; this.#notify() })
     socket.on('end', () => { this.ended = true; this.#notify() })
     socket.on('error', () => {})
   }
@@ -121,6 +123,7 @@ class RawWsClient {
     const socket = net.connect(port, '127.0.0.1')
     socket.setNoDelay(true)
     const client = new RawWsClient(socket)
+    liveClients.add(client)
     await new Promise<void>((resolve, reject) => {
       socket.once('connect', () => resolve())
       socket.once('error', reject)
@@ -137,7 +140,7 @@ class RawWsClient {
       '',
     ].join('\r\n')
     const upgraded = new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('upgrade timed out')), 3_000)
+      const timer = setTimeout(() => { socket.off('data', onData); client.destroy(); reject(new Error('upgrade timed out')) }, 3_000) // test-standards-allow: no-arbitrary-sleep — bounded deadline guard on the HTTP upgrade event, cleared once response headers arrive
       const onData = () => {
         const joined = Buffer.concat(client.#chunks)
         const end = joined.indexOf('\r\n\r\n')
@@ -157,7 +160,12 @@ class RawWsClient {
       socket.on('data', onData)
     })
     socket.write(headers)
-    await upgraded
+    try {
+      await upgraded
+    } catch (error) {
+      client.destroy()
+      throw error
+    }
     return client
   }
 
@@ -186,7 +194,7 @@ class RawWsClient {
 
   #waitEvent(ms: number): Promise<void> {
     return new Promise(resolve => {
-      const timer = setTimeout(() => {
+      const timer = setTimeout(() => { // test-standards-allow: no-arbitrary-sleep — event-wait timeout fallback; #notify resolves immediately on frame or socket close
         this.#waiters.delete(onWake)
         resolve()
       }, ms)
@@ -249,6 +257,7 @@ class RawWsClient {
   }
 
   destroy(): void {
+    liveClients.delete(this)
     this.socket.destroy()
   }
 }
@@ -317,15 +326,27 @@ interface Env {
 const cleanups: (() => Promise<void> | void)[] = []
 const dirsToClean: string[] = []
 
-afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
-  for (const dir of dirsToClean.splice(0)) {
-    for (const name of ['devices.json', 'host-key.json', 'lease.json', 'efforts.json']) {
-      const file = join(dir, name)
-      if (existsSync(file)) unlinkSync(file)
-    }
-    if (existsSync(dir)) rmdirSync(dir)
+function removeTempDirNonRecursive(dir: string): void {
+  if (!existsSync(dir)) return
+  let hasSubdirectory = false
+  for (const name of readdirSync(dir)) {
+    const full = join(dir, name)
+    const stat = lstatSync(full)
+    if (stat.isFile() || stat.isSymbolicLink()) unlinkSync(full)
+    else hasSubdirectory = true
   }
+  if (!hasSubdirectory && existsSync(dir)) rmdirSync(dir)
+}
+
+afterEach(async () => {
+  for (const client of [...liveClients]) client.destroy()
+  liveClients.clear()
+  const results = await Promise.allSettled(cleanups.splice(0).reverse().map(async cleanup => cleanup()))
+  for (const dir of dirsToClean.splice(0)) {
+    removeTempDirNonRecursive(dir)
+  }
+  const rejected = results.find((result): result is PromiseRejectedResult => result.status === 'rejected')
+  if (rejected !== undefined) throw rejected.reason
 })
 
 async function makeEnv(options: { readonly now?: () => number } = {}): Promise<Env> {
@@ -411,6 +432,11 @@ async function makeEnv(options: { readonly now?: () => number } = {}): Promise<E
 
   const upgradeHandler = createBridgeUpgradeHandler(hub, roster, log)
   const server = http.createServer((_req, res) => { res.writeHead(404); res.end() })
+  const hostSockets = new Set<net.Socket>()
+  server.on('connection', (socket: net.Socket) => {
+    hostSockets.add(socket)
+    socket.on('close', () => hostSockets.delete(socket))
+  })
   server.on('upgrade', (req, socket: Duplex, head: Buffer) => {
     void upgradeHandler(req, socket, head).catch(() => socket.destroy())
   })
@@ -421,32 +447,36 @@ async function makeEnv(options: { readonly now?: () => number } = {}): Promise<E
 
   const relayC2SChunks: Buffer[] = []
   const relayS2CChunks: Buffer[] = []
-  const relaySockets = new Set<net.Socket>()
+  const relayInboundSockets = new Set<net.Socket>()
+  const relayOutboundSockets = new Set<net.Socket>()
   const relay = net.createServer(inbound => {
     const outbound = net.connect(hostPort, '127.0.0.1')
-    relaySockets.add(inbound)
-    relaySockets.add(outbound)
-    const drop = (): void => { relaySockets.delete(inbound); relaySockets.delete(outbound) }
-    inbound.on('close', drop)
-    outbound.on('close', drop)
+    relayInboundSockets.add(inbound)
+    relayOutboundSockets.add(outbound)
+    inbound.on('close', () => { relayInboundSockets.delete(inbound); outbound.destroy() })
+    outbound.on('close', () => { relayOutboundSockets.delete(outbound); inbound.destroy() })
     inbound.on('data', chunk => { relayC2SChunks.push(Buffer.from(chunk)); outbound.write(chunk) })
     outbound.on('data', chunk => { relayS2CChunks.push(Buffer.from(chunk)); inbound.write(chunk) })
     inbound.on('error', () => outbound.destroy())
     outbound.on('error', () => inbound.destroy())
-    inbound.on('close', () => outbound.destroy())
-    outbound.on('close', () => inbound.destroy())
   })
   await new Promise<void>(resolve => relay.listen(0, '127.0.0.1', () => resolve()))
   const relayAddress = relay.address()
   if (relayAddress === null || typeof relayAddress === 'string') throw new Error('relay server has no port')
 
   cleanups.push(async () => {
+    const destroyAll = (sockets: Iterable<net.Socket>): void => { for (const sock of sockets) sock.destroy() }
+    destroyAll(hostSockets)
+    destroyAll(relayInboundSockets)
+    destroyAll(relayOutboundSockets)
     hub.dispose()
     await publisher.stop().catch(() => undefined)
-    await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections?.() })
-    for (const sock of relaySockets) sock.destroy()
-    relaySockets.clear()
-    await new Promise<void>(resolve => { relay.close(() => resolve()) })
+    server.closeAllConnections?.()
+    await Promise.all([
+      new Promise<void>(resolve => { if (!server.listening) { resolve(); return } server.close(() => resolve()) }),
+      new Promise<void>(resolve => { if (!relay.listening) { resolve(); return } relay.close(() => resolve()) }),
+    ])
+    await roster.reload().catch(() => undefined)
   })
 
   return {
@@ -473,24 +503,25 @@ function clientIdentity(): { privateKey: KeyObject; pubKeyB64: string; spkiDer: 
 }
 
 async function waitForCondition(check: () => boolean | Promise<boolean>, timeoutMs = 3_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  while (!(await check())) {
-    if (Date.now() >= deadline) throw new Error('condition did not become true in time')
-    await new Promise(resolve => setTimeout(resolve, 20))
-  }
+  await vi.waitFor(async () => {
+    expect(await check()).toBe(true)
+  }, { timeout: timeoutMs, interval: 20 })
 }
 
 describe('host secure.session.v1 wiring', () => {
-  it('runs WSEC over a real upgrade through a TCP relay so the relay only sees ciphertext, serves encrypted readToken RPC and persists securePinned', async () => {
+  it('user runs WSEC over a real upgrade through a TCP relay so the relay only sees ciphertext, serves encrypted readToken RPC and persists securePinned', async () => {
+    // Given a host with secure.session.v1, an enrolled device and a TCP relay recording all bytes
     const env = await makeEnv()
     const identity = clientIdentity()
     const enrollment = await env.roster.enroll(identity.pubKeyB64)
-    expect(enrollment).toBeDefined()
-    const deviceId = enrollment!.deviceId
-    const deviceToken = enrollment!.deviceToken
+    if (enrollment === undefined) throw new Error('fixture device enrollment failed')
+    expect(enrollment.deviceToken.length).toBeGreaterThan(0)
+    const deviceId = enrollment.deviceId
+    const deviceToken = enrollment.deviceToken
 
     const client = await RawWsClient.connect(env.relayPort, deviceToken)
     try {
+      // When the client performs hello, WSEC handshake and encrypted session.list, ping and rendezvous RPCs
       client.sendText(JSON.stringify({ t: 'req', id: 1, m: 'hello', p: { proto: 1, cap: ['secure.session.v1', 'transport.rendezvous.v1', 'frame.deflate.v1'] } }))
       const helloR = await client.nextTextJson()
       expect(helloR.t).toBe('res')
@@ -554,8 +585,13 @@ describe('host secure.session.v1 wiring', () => {
       const onDisk = JSON.parse(readFileSync(join(env.dir, 'devices.json'), 'utf8')) as { devices: Record<string, unknown>[] }
       expect(onDisk.devices.find(row => row.deviceId === deviceId)?.securePinned).toBe(true)
 
+      // Then securePinned persists and relay only sees complete WSEC binary records after the plaintext hello
       await settle()
-      await new Promise(resolve => setTimeout(resolve, 50))
+      await waitForCondition(() => {
+        const raw = env.relayS2C()
+        const end = raw.indexOf('\r\n\r\n')
+        return end >= 0 && parseUnmaskedServerFrames(raw.subarray(end + 4)).rest.length === 0
+      })
       const relayServerRaw = env.relayS2C()
       const headerEnd = relayServerRaw.indexOf('\r\n\r\n')
       const { frames: relayFrames } = parseUnmaskedServerFrames(relayServerRaw.subarray(headerEnd + 4))
@@ -590,7 +626,10 @@ describe('host secure.session.v1 wiring', () => {
     }
   })
 
-  it('rejects tampered records, Active plaintext frames and Negotiating text frames with close 1008 without dispatching', async () => {
+  it('user rejects tampered records, Active plaintext frames and Negotiating text frames with close 1008 without dispatching', async () => {
+    // Given an enrolled device and fresh connections through the relay to a secure.session.v1 host
+    // When clients send a tampered record, Active plaintext, Negotiating business text and a replayed record
+    // Then every offending socket closes with 1008 and session.list is never dispatched
     const env = await makeEnv()
     const identity = clientIdentity()
     const enrollment = (await env.roster.enroll(identity.pubKeyB64))!
@@ -644,7 +683,10 @@ describe('host secure.session.v1 wiring', () => {
     replayClient.destroy()
   })
 
-  it('closes 1008 on plaintext transport.rendezvous.v1 and on securePinned downgrade while legacy clients without pin or pubKey stay legacy', async () => {
+  it('operator closes 1008 on plaintext transport.rendezvous.v1 and on securePinned downgrade while legacy clients without pin or pubKey stay legacy', async () => {
+    // Given an enrolled device on a host supporting both legacy and secure.session.v1 clients
+    // When plaintext rendezvous, unpinned legacy, pinned downgrade and rosterless transports are exercised
+    // Then plaintext rendezvous and pinned downgrade close 1008 while unpinned legacy traffic succeeds
     const env = await makeEnv()
     const identity = clientIdentity()
     const enrollment = (await env.roster.enroll(identity.pubKeyB64))!
@@ -709,12 +751,15 @@ describe('host secure.session.v1 wiring', () => {
     conn.dispose({ code: 1000, reason: 'done' })
   })
 
-  it('RendezvousPublisher.credential merges concurrent calls and enforces rotation cooldown without leaking lease secrets', async () => {
+  it('operator merges concurrent RendezvousPublisher.credential calls and enforces rotation cooldown without leaking lease secrets', async () => {
+    // Given a publisher on a controllable clock starting three concurrent rotate requests
+    // When credentials are requested concurrently, inside the 60s cooldown and after 61s
+    // Then concurrent calls share one PUT, cooldown reuses the token, rotation mints a new one and lease secret never leaks
     let clock = 1_800_000_000_000
     const env = await makeEnv({ now: () => clock })
     const concurrent = await Promise.all([env.publisher.credential(true), env.publisher.credential(true), env.publisher.credential(true)])
     for (const entry of concurrent) {
-      expect(entry).toBeDefined()
+      expect(typeof entry?.readToken).toBe('string')
       expect(Object.keys(entry as RendezvousReadTokenCredential).sort()).toEqual(['readToken', 'readTokenExpiresAt'])
       expect(JSON.stringify(entry)).not.toContain(LEASE_SECRET_MARKER)
     }

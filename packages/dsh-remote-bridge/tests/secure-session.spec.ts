@@ -328,7 +328,10 @@ function sealRawPlaintext(params: {
 }
 
 describe('secure.session.v1 fixed cross-platform vectors', () => {
-  it('matches scalars, SEC1 public points, SPKI DER, hostIdentity and ECDH Z', () => {
+  it('user matches scalars, SEC1 public points, SPKI DER, hostIdentity and ECDH Z', () => {
+    // Given the fixed P-256 scalar and public-key vectors
+    // When deriving SEC1 points, SPKI DER, hostIdentity and ECDH shared secret
+    // Then every derived value equals the cross-platform vector
     expect(p256PublicPointFromScalar(buf(V.scalarsHex.eC))).toEqual(buf(V.publicKeys.clientEphPointHex))
     expect(p256PublicPointFromScalar(buf(V.scalarsHex.eS))).toEqual(buf(V.publicKeys.hostEphPointHex))
     expect(p256SpkiBase64UrlFromScalar(buf(V.scalarsHex.skHostStatic))).toBe(V.publicKeys.hostPublicKeyBase64Url)
@@ -344,7 +347,10 @@ describe('secure.session.v1 fixed cross-platform vectors', () => {
     expect(hex(zFromClient)).toBe(V.ecdh.zHex)
   })
 
-  it('rejects non-curve, infinity, compressed, out-of-field and non-65B SEC1 encodings', () => {
+  it('user rejects non-curve, infinity, compressed, out-of-field and non-65B SEC1 encodings', () => {
+    // Given a valid uncompressed P-256 point and malformed point encodings
+    // When checking each candidate with isValidP256UncompressedPoint
+    // Then only the exact 65-byte uncompressed curve point is accepted
     const point = buf(V.publicKeys.clientEphPointHex)
     expect(isValidP256UncompressedPoint(point)).toBe(true)
     expect(isValidP256UncompressedPoint(buf(V.negative.compressedPrefixPointHex))).toBe(false)
@@ -357,7 +363,10 @@ describe('secure.session.v1 fixed cross-platform vectors', () => {
     expect(isValidP256UncompressedPoint(Buffer.concat([point, Buffer.from([0])]))).toBe(false)
   })
 
-  it('matches transcript bytes/hash, sessionId and all six HKDF outputs', () => {
+  it('user matches transcript bytes/hash, sessionId and all six HKDF outputs', () => {
+    // Given fixed transcript inputs and ECDH secret from the vectors
+    // When computing the secure transcript and deriving HKDF session keys
+    // Then transcript hash, sessionId and every HKDF output match the vectors and directions differ
     const transcript = computeSecureTranscript({
       hostIdentityDigest: buf(V.publicKeys.hostIdentityDigestHex),
       deviceId: V.handshakeInputs.deviceId,
@@ -386,7 +395,10 @@ describe('secure.session.v1 fixed cross-platform vectors', () => {
     expect(keys.ivC2S.equals(keys.ivS2C)).toBe(false)
   })
 
-  it('builds verifiable Flight 2 and Flight 3 with exact confirms and single-hash M_S/M_C signatures', () => {
+  it('user builds verifiable Flight 2 and Flight 3 with exact confirms and single-hash M_S/M_C signatures', () => {
+    // Given a host handshake seeded with the vector ephemeral key and nonceS
+    // When processing Flight 1, verifying Flight 2 and completing Flight 3
+    // Then flights, confirms and signatures match vectors and host enters Active at counter 1
     expect(hex(validFlight1())).toBe(V.handshakeFrames.flight1Hex)
     const host = makeHandshake()
     const flight2 = host.receiveFlight1(Buffer.from(V.handshakeFrames.flight1Hex, 'hex'))
@@ -420,7 +432,10 @@ describe('secure.session.v1 fixed cross-platform vectors', () => {
     expect(codec.nextSendCounter).toBe(1n)
   })
 
-  it('verifies sample flight signatures and produces exact AES-256-GCM vectors', () => {
+  it('user verifies sample flight signatures and produces exact AES-256-GCM vectors', () => {
+    // Given sample Flight 2/3 frames and the AEAD plaintext/ciphertext vectors
+    // When verifying raw P-1363 signatures and sealing/opening each vector record
+    // Then signatures, confirms and frame hex match and round-trip payloads equal
     const sample2 = buf(V.handshakeFrames.flight2SampleHex)
     const sample3 = buf(V.handshakeFrames.flight3SampleHex)
     const hostKey = createPublicKey(privateKeyFromScalarHex(V.scalarsHex.skHostStatic))
@@ -471,7 +486,10 @@ describe('secure.session.v1 fixed cross-platform vectors', () => {
     }
   })
 
-  it('computes nonce and AAD layout byte-for-byte', () => {
+  it('user computes nonce and AAD layout byte-for-byte', () => {
+    // Given AEAD vector 3 with its IV base, counter, sessionId and direction
+    // When building the record nonce and AAD
+    // Then nonce and AAD hex match and AAD label and sessionId length have exact offsets
     const vector = V.aead[3]!
     const nonce = secureRecordNonce(buf(vector.ivBaseHex), BigInt(vector.counter))
     const aad = buildSecureRecordAad(V.transcript.sessionId, vector.directionByte, BigInt(vector.counter))
@@ -487,7 +505,10 @@ function verifyRawForVector(key: KeyObject, sig: Uint8Array, message: Uint8Array
 }
 
 describe('HostSecureHandshake trust anchors, roster binding and state machine', () => {
-  it('works with a TransportSigner-compatible signer and DeviceRoster.fromRosterDevice', () => {
+  it('operator accepts a TransportSigner-compatible signer and DeviceRoster.fromRosterDevice', () => {
+    // Given a TransportSigner-shaped host signer and roster entry with matching pubKey
+    // When creating a handshake via fromRosterDevice and completing the three flights
+    // Then host becomes Active and client opens a sealed host ping
     const hostPriv = privateKeyFromScalarHex(V.scalarsHex.skHostStatic)
     const signer = {
       hostPublicKey: V.publicKeys.hostPublicKeyBase64Url,
@@ -504,7 +525,10 @@ describe('HostSecureHandshake trust anchors, roster binding and state machine', 
     expect(clientCodec.open(codec.sealJSON({ t: 'ping', ts: 1 }))).toEqual({ t: 'ping', ts: 1 })
   })
 
-  it('rejects missing roster devicePubKey and mismatched signer identity', () => {
+  it('operator rejects missing roster devicePubKey and mismatched signer identity', () => {
+    // Given a roster device without pubKey and a signer with mismatched hostIdentity
+    // When constructing HostSecureHandshake from those inputs
+    // Then both constructions throw before any handshake starts
     expect(() => HostSecureHandshake.fromRosterDevice(
       { deviceId: V.handshakeInputs.deviceId },
       { hostPrivateKey: buf(V.scalarsHex.skHostStatic) },
@@ -518,14 +542,20 @@ describe('HostSecureHandshake trust anchors, roster binding and state machine', 
     })).toThrow()
   })
 
-  it('rejects Flight 1 deviceId different from authenticated Bearer deviceId and fails closed', () => {
+  it('operator rejects Flight 1 deviceId different from authenticated Bearer deviceId and fails closed', () => {
+    // Given a host handshake bound to authenticated device dev_bearer_authenticated_id
+    // When receiving Flight 1 for a different deviceId and then retrying after failure
+    // Then mismatch fails with device_id_mismatch and later frames fail with invalid_state
     const host = makeHandshake({ deviceId: 'dev_bearer_authenticated_id' })
     expectSecureError(() => host.receiveFlight1(validFlight1(V.handshakeInputs.deviceId)), 'device_id_mismatch')
     expect(host.state).toBe('failed')
     expectSecureError(() => host.receiveFlight1(validFlight1('dev_bearer_authenticated_id')), 'invalid_state')
   })
 
-  it('rejects short, long, trailing, malformed header and non-SEC1 Flight 1 frames', () => {
+  it('operator rejects short, long, trailing, malformed header and non-SEC1 Flight 1 frames', () => {
+    // Given truncated, extended, header-tampered and non-SEC1 Flight 1 variants plus bad deviceIds
+    // When passing each variant to receiveFlight1 or buildFlight1
+    // Then every malformed frame or deviceId throws and bad points fail with invalid_point
     const base = validFlight1()
     const variants = [
       base.subarray(0, base.length - 1),
@@ -554,7 +584,10 @@ describe('HostSecureHandshake trust anchors, roster binding and state machine', 
     expectSecureError(() => makeHandshake().receiveFlight1(offCurveFlight1), 'invalid_point')
   })
 
-  it('uses roster devicePubKey rather than any self-reported key for Flight 3', () => {
+  it('operator uses roster devicePubKey rather than any self-reported key for Flight 3', () => {
+    // Given an attacker keypair, a self-reported key appended to Flight 1, and a wrong roster key
+    // When presenting Flight 3 or Flight 1 signed or extended under the attacker or mismatched key
+    // Then roster key binding rejects invalid signatures with invalid_signature and failed state
     const attackerScalar = randomBytes(32)
     const attackerPrivate = privateKeyFromScalarHex(attackerScalar.toString('hex'))
     const host = makeHandshake()
@@ -576,7 +609,10 @@ describe('HostSecureHandshake trust anchors, roster binding and state machine', 
     expect(wrongRosterHost.state).toBe('failed')
   })
 
-  it('rejects DER signatures, zero/out-of-range r||s scalars and bad clientConfirm', () => {
+  it('operator rejects DER signatures, zero/out-of-range r||s scalars and bad clientConfirm', () => {
+    // Given DER-encoded or padded signatures, zero/ff scalar signatures and wrong clientConfirm
+    // When submitting each malformed Flight 3 after a valid Flight 2
+    // Then each Flight 3 is rejected, host enters failed, and confirm errors are confirm_mismatch
     const transcriptHash = buf(V.transcript.hashHex)
     const message = clientAuthSigningMessage(transcriptHash)
     const der = cryptoSign('sha256', message, clientStaticKey())
@@ -605,7 +641,10 @@ describe('HostSecureHandshake trust anchors, roster binding and state machine', 
     expect(() => confirmHost.receiveFlight3(ctx.flight3)).toThrow()
   })
 
-  it('rejects Flight 3 replay on handshake and repeated handshakes after Active', () => {
+  it('operator rejects Flight 3 replay on handshake and repeated handshakes after Active', () => {
+    // Given a host that already reached Active via client handshake
+    // When replaying Flight 3 and Flight 1 on that Active host
+    // Then replayed handshake frames fail with invalid_state while existing encrypted traffic still opens
     const { host, hostCodec, clientCodec } = activeHostAndClient()
     const ctx = completeClientFlight(makeHandshake())
     expectSecureError(() => host.receiveFlight3(ctx.flight3), 'invalid_state')
@@ -613,7 +652,10 @@ describe('HostSecureHandshake trust anchors, roster binding and state machine', 
     expect(hostCodec.open(clientCodec.sealJSON({ t: 'ping', ts: 9 }))).toEqual({ t: 'ping', ts: 9 })
   })
 
-  it('rejects tampered Flight 2 signature, confirm, point or wrong pinned hostIdentity', () => {
+  it('user rejects tampered Flight 2 signature, confirm, point or wrong pinned hostIdentity', () => {
+    // Given a valid Flight 2 frame and derived verification context
+    // When flipping bytes or verifying under wrong SPKI, hostIdentity, length or trailing byte
+    // Then untampered Flight 2 verifies while every tampered variant throws
     const host = makeHandshake()
     const flight2 = host.receiveFlight1(validFlight1())
     const transcriptHash = buf(V.transcript.hashHex)
@@ -638,7 +680,10 @@ describe('HostSecureHandshake trust anchors, roster binding and state machine', 
     expect(() => verifyWith(trailing)).toThrow()
   })
 
-  it('uses fresh ephemeral ECDH and fresh sessionId per connection by default', () => {
+  it('operator default handshakes use fresh ephemeral ECDH points and nonceS per connection', () => {
+    // Given two default HostSecureHandshake instances with the same static host key and device
+    // When processing the same Flight 1 on both
+    // Then each host produces a distinct hostEphPoint and nonceS
     const a = new HostSecureHandshake({
       deviceId: V.handshakeInputs.deviceId,
       devicePubKey: V.publicKeys.devicePublicKeyBase64Url,
@@ -657,7 +702,10 @@ describe('HostSecureHandshake trust anchors, roster binding and state machine', 
 })
 
 describe('SecureRecordCodec AEAD, counter, direction and replay enforcement', () => {
-  it('seals and opens bidirectionally with independent directional keys and counters', () => {
+  it('user seals and opens bidirectionally with independent directional keys and counters', () => {
+    // Given paired Active client and host codecs
+    // When exchanging sealed request/response and then closing the host codec
+    // Then direction bytes, payloads and counters track independently and closed codec rejects seal with invalid_state
     const { hostCodec, clientCodec } = activeHostAndClient()
     const req = { t: 'req', id: 42, m: 'session.prompt', p: { text: '你好 Whale' } }
     const wire1 = clientCodec.sealJSON(req)
@@ -676,7 +724,10 @@ describe('SecureRecordCodec AEAD, counter, direction and replay enforcement', ()
     expectSecureError(() => hostCodec.sealJSON(req), 'invalid_state')
   })
 
-  it('detects replayed records and never advances expectedRecvCounter on failure', () => {
+  it('user detects replayed records and never advances expectedRecvCounter on failure', () => {
+    // Given two distinct client records sealed in counter order
+    // When opening the first, replaying it, then opening the second and replaying it
+    // Then first opens advance counter once and replays fail with replay without advancing counter
     const { hostCodec, clientCodec } = activeHostAndClient()
     const frame1 = clientCodec.sealJSON({ t: 'ping', ts: 1 })
     const frame2 = clientCodec.sealJSON({ t: 'ping', ts: 2 })
@@ -690,7 +741,10 @@ describe('SecureRecordCodec AEAD, counter, direction and replay enforcement', ()
     expect(hostCodec.expectedRecvCounter).toBe(3n)
   })
 
-  it('rejects counter jumps and valid-tag wrong-counter frames without advancing expectedRecvCounter', () => {
+  it('user rejects counter jumps and valid-tag wrong-counter frames without advancing expectedRecvCounter', () => {
+    // Given a host codec expecting counter 1 and a client codec jumping to counter 6
+    // When opening a counter-6 frame and a header-counter-tampered frame
+    // Then both fail and expectedRecvCounter stays unchanged
     const { hostCodec, clientCodec } = activeHostAndClient()
     for (let i = 1; i <= 4; i += 1) clientCodec.sealJSON({ t: 'ping', ts: i })
     const fifth = clientCodec.sealJSON({ t: 'ping', ts: 5 })
@@ -725,7 +779,10 @@ describe('SecureRecordCodec AEAD, counter, direction and replay enforcement', ()
     expect(hostAt5.expectedRecvCounter).toBe(5n)
   })
 
-  it('rejects bit flips in ciphertext, tag, direction or header before delivering payload', () => {
+  it('user rejects bit flips in ciphertext, tag, direction or header before delivering payload', () => {
+    // Given valid sealed C2S and S2C records
+    // When flipping ciphertext, tag, direction or reflected-direction bytes before open
+    // Then mutated or reflected records throw and host expectedRecvCounter stays 1
     const { hostCodec, clientCodec } = activeHostAndClient()
     const valid = clientCodec.sealJSON({ t: 'req', id: 7, m: 'session.list', p: {} })
     const ctFlip = Buffer.from(valid); ctFlip[22]! ^= 0x80
@@ -745,7 +802,10 @@ describe('SecureRecordCodec AEAD, counter, direction and replay enforcement', ()
     expect(hostCodec.expectedRecvCounter).toBe(1n)
   })
 
-  it('rejects truncation, trailing bytes, bodyLen mismatch and handshake frames on Active codec', () => {
+  it('user rejects truncation, trailing bytes, bodyLen mismatch and handshake frames on Active codec', () => {
+    // Given a valid Active record and structural/header/handshake mutations
+    // When opening each malformed or non-record frame on the host codec
+    // Then every frame throws SecureSessionError and expectedRecvCounter stays 1
     const { hostCodec, clientCodec } = activeHostAndClient()
     const valid = clientCodec.sealJSON({ t: 'ping', ts: 1 })
     const badBodyLen = Buffer.from(valid); badBodyLen.writeUInt32BE(bodyLenOf(valid) + 1, 15)
@@ -771,7 +831,10 @@ describe('SecureRecordCodec AEAD, counter, direction and replay enforcement', ()
     }
   })
 
-  it('rejects authenticated non-0x01 innerKind, bad UTF-8, non-object JSON and trailing garbage', () => {
+  it('user rejects authenticated non-0x01 innerKind, bad UTF-8, non-object JSON and trailing garbage', () => {
+    // Given AEAD-authenticated frames whose decrypted plaintext violates innerKind, UTF-8 or JSON object shape
+    // When opening each authenticated malformed payload on the host codec
+    // Then all throw SecureSessionError without advancing expectedRecvCounter and inner kind 0x02 reports invalid_inner_kind
     const { hostCodec } = activeHostAndClient()
     // Build each with explicit plaintext bytes so malformed JSON is genuinely authenticated.
     const rawCases = [
@@ -805,7 +868,10 @@ describe('SecureRecordCodec AEAD, counter, direction and replay enforcement', ()
     })), 'invalid_inner_kind')
   })
 
-  it('enforces JSON size/type bounds, record counter ceiling and 24-hour session lifetime', () => {
+  it('user codec enforces JSON size/type bounds, record counter ceiling and 24-hour session lifetime', () => {
+    // Given a codec at counter 0, a codec at the record ceiling and an expired 24h codec
+    // When sealing valid, non-object, oversized or post-ceiling payloads
+    // Then zero counter, post-ceiling, expiry, non-object and oversize cases all throw
     expect(() => new SecureRecordCodec({
       role: 'client', sessionId: V.transcript.sessionId,
       kC2S: buf(V.hkdf.kC2SHex), kS2C: buf(V.hkdf.kS2CHex), ivC2S: buf(V.hkdf.ivC2SHex), ivS2C: buf(V.hkdf.ivS2CHex),
@@ -832,7 +898,10 @@ describe('SecureRecordCodec AEAD, counter, direction and replay enforcement', ()
     expect(() => codec.sealJSON({ t: 'x'.repeat(SECURE_MAX_JSON_BYTES + 64) })).toThrow()
   })
 
-  it('never includes secret key/Z material in error messages', () => {
+  it('user error messages never include secret key/Z material', () => {
+    // Given a tampered sealed record carrying a marker prompt and known session secrets
+    // When catching the error thrown when opening the tampered frame
+    // Then error message contains neither host scalar, session key, ECDH Z nor prompt plaintext
     const { hostCodec, clientCodec } = activeHostAndClient()
     const frame = clientCodec.sealJSON({ t: 'req', id: 1, m: 'session.prompt', p: { text: 'SECRET_PROMPT' } })
     frame[frame.length - 1]! ^= 1
@@ -849,7 +918,10 @@ function bodyLenOf(frame: Buffer): number {
 }
 
 describe('Active plaintext, deflate and handshake frame rejection helpers', () => {
-  it('rejects text JSON, plaintext binary JSON and legacy deflateRaw binary frames with close 1008', () => {
+  it('user Active codec rejects text JSON, plaintext binary JSON and legacy deflateRaw binary frames with close 1008', () => {
+    // Given text JSON, plaintext JSON binary and deflateRaw-compressed binary payloads
+    // When inspecting them via inspectActiveInbound and isAllowedActiveInbound on an Active connection
+    // Then all are disallowed with closeCode 1008 and their respective kind labels
     const textJson = '{"t":"req","id":1,"m":"transport.rendezvous.v1","p":{}}'
     expect(inspectActiveInbound(textJson, false)).toEqual({ allowed: false, kind: 'text-frame', closeCode: 1008 })
     expect(inspectActiveInbound(Buffer.from(textJson), false)).toEqual({ allowed: false, kind: 'text-frame', closeCode: 1008 })
@@ -869,7 +941,10 @@ describe('Active plaintext, deflate and handshake frame rejection helpers', () =
     expect(isAllowedActiveInbound(Buffer.from([0x57, 0x53, 0x5a, 0x01]), true)).toBe(false)
   })
 
-  it('rejects repeated handshake frames and malformed WSEC headers while accepting outer-valid records', () => {
+  it('user rejects repeated handshake frames and malformed WSEC headers while accepting outer-valid records', () => {
+    // Given Flight 1, a fake Flight 3 header, a valid sealed record and corrupted WSEC headers
+    // When inspecting each frame with inspectActiveInbound in Active mode
+    // Then handshake and malformed frames are rejected with 1008 while only the outer-valid record is allowed
     const { clientCodec } = activeHostAndClient()
     const flight1 = validFlight1()
     expect(inspectActiveInbound(flight1, true)).toEqual({ allowed: false, kind: 'handshake-frame', closeCode: 1008 })
@@ -888,7 +963,10 @@ describe('Active plaintext, deflate and handshake frame rejection helpers', () =
     }
   })
 
-  it('does not deliver payload to codec.open for plaintext or compressed frames', () => {
+  it('user plaintext or compressed frames are not delivered to codec.open', () => {
+    // Given an Active host codec and plaintext, compressed or handshake inputs
+    // When passing each input directly to hostCodec.open
+    // Then every input throws and expectedRecvCounter remains 1
     const { hostCodec } = activeHostAndClient()
     const big = JSON.stringify({ t: 'req', id: 5, m: 'x', p: { s: 'z'.repeat(3000) } })
     for (const input of [Buffer.from(big), deflateRawSync(Buffer.from(big)), validFlight1()]) {

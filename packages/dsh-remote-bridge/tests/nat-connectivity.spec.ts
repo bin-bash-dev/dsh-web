@@ -60,10 +60,19 @@ function makeFakeManager(overrides?: { externalPort?: number; externalAddress?: 
   return state
 }
 
-function flush(): Promise<void> { return new Promise(resolve => setTimeout(resolve, 10)) }
+async function waitForCondition(condition: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!condition()) {
+    if (Date.now() >= deadline) throw new Error('condition was not met before deadline')
+    await new Promise<void>(resolve => setImmediate(resolve))
+  }
+}
 
 describe('NAT connectivity helpers and port mapping controller', () => {
-  it('derives Go observed URL safely and parses bounded observed payloads', async () => {
+  it('user NAT connectivity helper derives Go observed URL safely and parses bounded observed payloads', async () => {
+    // Given relay control URLs, observed JSON payloads, and HTTP fetch outcomes
+    // When observed URLs and payloads are derived or requested
+    // Then HTTPS/loopback URLs resolve and untrusted, oversized, or failed responses return undefined
     expect(GO_OBSERVED_PATH).toBe('/v1/relay/observed')
     expect(goObservedUrlFromControlUrl('https://relay.example.com/v1/relay?token=x#h')).toBe('https://relay.example.com/v1/relay/observed')
     expect(goObservedUrlFromControlUrl('https://relay.example.com/prefix/')).toBe('https://relay.example.com/v1/relay/observed')
@@ -79,13 +88,16 @@ describe('NAT connectivity helpers and port mapping controller', () => {
     expect(await requestGoObserved('https://r.example.com/v1/relay/observed', 1000, async () => { throw new Error('down') })).toBeUndefined()
   })
 
-  it('never starts or maps when disabled or when the direct listener is not TLS', async () => {
+  it('operator NAT controller never starts or maps when disabled or when the direct listener is not TLS', async () => {
+    // Given a disabled controller and a plain-HTTP (non-TLS) listener
     const disabledFake = makeFakeManager()
     const disabled = new NatPortMappingController({ enabled: false, createManager: () => disabledFake.manager }, {
       isTls: () => true, getPort: () => 4430, issueProbeToken: () => 'tok', log: () => {},
     })
+    // When both controllers start and refresh
     expect(disabled.start()).toBe(false)
     await disabled.refreshNow()
+    // Then disabled controller maps nothing and publishes no candidates
     expect(disabledFake.mapCalls).toBe(0)
     expect(disabled.extraCandidates()).toEqual([])
     disabled.stop()
@@ -96,12 +108,14 @@ describe('NAT connectivity helpers and port mapping controller', () => {
     })
     expect(plain.start()).toBe(false)
     await plain.refreshNow()
+    // Then non-TLS controller likewise maps nothing and publishes no candidates
     expect(plainFake.mapCalls).toBe(0)
     expect(plain.extraCandidates()).toEqual([])
     plain.stop()
   })
 
-  it('publishes verified tier-1 wss candidates and withdraws them as soon as endpoint or TLS gate fails', async () => {
+  it('operator NAT controller publishes verified tier-1 wss candidates and withdraws them as soon as endpoint or TLS gate fails', async () => {
+    // Given a TLS listener and a fake NAT manager with verified publishable endpoint 203.0.113.77:8443
     const fake = makeFakeManager()
     let tls = true
     let currentPort = 4520
@@ -117,6 +131,7 @@ describe('NAT connectivity helpers and port mapping controller', () => {
       issueProbeToken: () => 'probe-token-1',
       log: () => {},
     })
+    // When the controller starts and completes a verified refresh
     expect(controller.extraCandidates()).toEqual([])
     expect(controller.start()).toBe(true)
     await controller.refreshNow()
@@ -131,25 +146,29 @@ describe('NAT connectivity helpers and port mapping controller', () => {
       carrier: 'websocket',
     })
 
+    // When the manager loses its publishable endpoint, the candidate withdraws until re-verification completes
     fake.publishable = null
     expect(controller.extraCandidates()).toEqual([])
-    await flush()
-    expect(controller.extraCandidates().length).toBeGreaterThanOrEqual(0)
+    await waitForCondition(() => fake.publishable !== null)
     await controller.refreshNow()
+    // Then the refreshed mapping restores the verified candidate
     expect(controller.extraCandidates()).toHaveLength(1)
 
+    // When TLS turns off or the listener port changes, the candidate is withheld again
     tls = false
     expect(controller.extraCandidates()).toEqual([])
     tls = true
     currentPort = 9999
     expect(controller.extraCandidates()).toEqual([])
+    // When stopped, candidates clear and the manager is revoked and closed
     controller.stop()
     expect(controller.extraCandidates()).toEqual([])
     expect(fake.revokeAllCalls).toBe(1)
     expect(fake.closeCalls).toBe(1)
   })
 
-  it('does not publish candidates when HTTP reachability fails or Go-observed public IP conflicts', async () => {
+  it('operator NAT controller does not publish candidates when HTTP reachability fails or Go-observed public IP conflicts', async () => {
+    // Given a controller whose external HTTP probe returns 404
     const logs: string[] = []
     const rejectedFake = makeFakeManager()
     const rejected = new NatPortMappingController({
@@ -160,13 +179,15 @@ describe('NAT connectivity helpers and port mapping controller', () => {
     }, {
       isTls: () => true, getPort: () => 4520, issueProbeToken: () => 'bad', log: m => logs.push(m),
     })
+    // When start and refresh run, the failed verification logs and publishes nothing
     rejected.start()
     await rejected.refreshNow()
-    await flush()
+    await waitForCondition(() => logs.some(line => line.includes('nat port mapping did not yield')))
     expect(rejected.extraCandidates()).toEqual([])
     expect(logs.some(line => line.includes('nat port mapping did not yield'))).toBe(true)
     rejected.stop()
 
+    // Given a controller whose Go-observed public IP differs from the mapped external address
     const conflictFake = makeFakeManager()
     const conflict = new NatPortMappingController({
       enabled: true,
@@ -180,6 +201,7 @@ describe('NAT connectivity helpers and port mapping controller', () => {
     })
     conflict.start()
     await conflict.refreshNow()
+    // Then the conflicting observation suppresses the candidate
     expect(conflict.extraCandidates()).toEqual([])
     conflict.stop()
 
@@ -196,11 +218,13 @@ describe('NAT connectivity helpers and port mapping controller', () => {
     })
     agree.start()
     await agree.refreshNow()
+    // Then an agreeing observation IP allows publishing the mapped endpoint
     expect(agree.extraCandidates()).toHaveLength(1)
     agree.stop()
   })
 
-  it('revokes a mapping that finishes after stop and never publishes it', async () => {
+  it('operator NAT controller revokes a mapping that finishes after stop and never publishes it', async () => {
+    // Given a mapping whose verification is held on a manual gate
     let release!: () => void
     const gate = new Promise<void>(resolve => { release = resolve })
     const fake = makeFakeManager({ mapDelay: gate })
@@ -209,10 +233,12 @@ describe('NAT connectivity helpers and port mapping controller', () => {
     }, {
       isTls: () => true, getPort: () => 4520, issueProbeToken: () => 't', log: () => {},
     })
+    // When stop runs before the in-flight mapping resolves and then the gate opens
     const pending = controller.refreshNow()
     controller.stop()
     release()
     await pending
+    // Then the late lease is revoked immediately and never published
     expect(fake.revokeCalls).toBe(1)
     expect(controller.activeLease).toBeUndefined()
     expect(controller.extraCandidates()).toEqual([])

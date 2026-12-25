@@ -328,6 +328,8 @@ describe('host transport direct WebSocket gateway', () => {
   })
 
   it('operator advertises interface addresses only for wildcard binds and never advertises LAN on loopback binds', () => {
+    // Given fake IPv4 and IPv6 host interfaces plus configured public origins
+    // When candidates are computed for wildcard, specific-address and loopback binds
     const wildcardV4 = hostCandidatesForBind({ scheme: 'ws', port: 4400, bindHost: '0.0.0.0', interfaces: fakeInterfaces })
     const wildcardV6 = hostCandidatesForBind({ scheme: 'wss', port: 4400, bindHost: '::', interfaces: fakeInterfaces })
     const singleV4 = hostCandidatesForBind({ scheme: 'ws', port: 4400, bindHost: '10.1.2.3', interfaces: fakeInterfaces })
@@ -341,6 +343,7 @@ describe('host transport direct WebSocket gateway', () => {
       interfaces: fakeInterfaces,
       publicOrigins: ['wss://node.example.com:443', 'ws://node.example.com:443'],
     })
+    // Then only wildcard binds advertise LAN addresses while loopback binds advertise none
     expect(wildcardV4.map(item => item.origin)).toEqual(['ws://192.168.44.7:4400'])
     expect(wildcardV6.map(item => item.origin)).toEqual(['wss://192.168.44.7:4400'])
     expect(singleV4.map(item => item.origin)).toEqual(['ws://10.1.2.3:4400'])
@@ -354,14 +357,17 @@ describe('host transport direct WebSocket gateway', () => {
   })
 
   it('operator loopback-bound real listener emits no LAN candidates in hello transport', async () => {
+    // Given a gateway bound to 127.0.0.1 with an enrolled roster device
     const dir = tempDir()
     const roster = new DeviceRoster({ file: join(dir, 'devices.json') })
     const token = await enrolledToken(roster)
     const gateway = await startGateway({ dir, roster, bindHost: '127.0.0.1' })
     const peer = trackPeer(await WsPeer.open(gateway.port as number, '/ios/v1', { authorization: `Bearer ${token}` }))
+    // When the client sends hello advertising transport.p2p over that loopback listener
     peer.sendRequest(1, 'hello', { proto: 1, minor: 0, cap: [CAP_TRANSPORT_P2P] })
     const hello = await peer.nextMessage()
     const transport = (hello.r as Record<string, unknown>).transport as TransportBundle
+    // Then hello carries a valid signature and zero LAN candidates
     expect(verifyEs256(transport.hostPublicKey, transport.sig, transportSigningBytes(transport))).toBe(true)
     expect(transport.candidates).toEqual([])
   })

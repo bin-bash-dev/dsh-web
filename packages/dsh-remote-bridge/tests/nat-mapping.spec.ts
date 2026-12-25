@@ -221,7 +221,10 @@ afterEach(() => {
 })
 
 describe('NAT protocol packet and XML parsers', () => {
-  it('builds and parses RFC 6886 NAT-PMP packets with exact offsets', () => {
+  it('user NAT-PMP codec builds and parses RFC 6886 packets with exact offsets', () => {
+    // Given RFC 6886 request and response fixtures
+    // When requests are built and replies parsed or rejected by result code and length
+    // Then exact byte offsets and decoded fields match the RFC
     expect([...buildNatPmpExternalAddressRequest()]).toEqual([0, 0])
     const req = buildNatPmpMappingRequest('TCP', 8080, 41000, 600)
     expect(req.length).toBe(12)
@@ -238,7 +241,8 @@ describe('NAT protocol packet and XML parsers', () => {
     expect(() => parseNatPmpMappingResponse(Buffer.alloc(10), 'TCP', 8080)).toThrow(/shorter/)
   })
 
-  it('builds 60-byte PCP MAP packets with nonce, lifetime, ports, and protocol byte', () => {
+  it('user PCP MAP codec builds 60-byte packets with nonce, lifetime, ports, and protocol byte', () => {
+    // Given a 12-byte PCP nonce and a 60-byte MAP request
     const nonce = Buffer.alloc(12, 0x5a)
     const request = buildPcpMapRequest({
       nonce,
@@ -258,9 +262,11 @@ describe('NAT protocol packet and XML parsers', () => {
     expect(request.readUInt16BE(40)).toBe(9000)
     expect(request.readUInt16BE(42)).toBe(39000)
 
+    // When a matching MAP reply and mismatched replies are parsed
     const parsed = parsePcpMapResponse(pcpMapReply(request, { externalPort: 45500 }), {
       nonce, transportProtocol: 'UDP', internalPort: 9000,
     })
+    // Then the valid reply decodes and nonce/result mismatches throw
     expect(parsed).toEqual({ externalAddress: '203.0.113.50', externalPort: 45500, lifetimeSeconds: 450 })
     expect(() => parsePcpMapResponse(pcpMapReply(request, { nonceOverride: Buffer.alloc(12, 1) }), {
       nonce, transportProtocol: 'UDP', internalPort: 9000,
@@ -270,7 +276,10 @@ describe('NAT protocol packet and XML parsers', () => {
     })).toThrow(/result code 8/)
   })
 
-  it('parses SSDP headers, SOAP faults, and WANIPConnection control URLs safely', () => {
+  it('operator SSDP and SOAP parser parses headers, faults, and WANIPConnection control URLs safely', () => {
+    // Given SSDP headers, a SOAP fault, and a two-service IGD description XML
+    // When headers, fault details, target kinds, and control URLs are parsed
+    // Then only valid WANIPConnection metadata resolves
     expect(parseSsdpHeaders('HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.1/d.xml\r\nST: urn:schemas-upnp-org:service:WANIPConnection:1\r\n\r\n')).toEqual({
       location: 'http://192.168.1.1/d.xml',
       st: 'urn:schemas-upnp-org:service:WANIPConnection:1',
@@ -287,7 +296,8 @@ describe('NAT protocol packet and XML parsers', () => {
 })
 
 describe('NatMappingManager UPnP IGD (fake HTTP + fake SSDP only)', () => {
-  it('maps, externally verifies before publishing, and revokes a lease', async () => {
+  it('operator UPnP manager maps, externally verifies before publishing, and revokes a lease', async () => {
+    // Given a fake UPnP IGD answering SSDP and SOAP over fake UDP/HTTP
     const udp = new FakeUdpNetwork()
     const upnp = new FakeUpnpGateway()
     udp.onSend = (packet, socket) => upnp.handleSsdp(packet, socket)
@@ -299,6 +309,7 @@ describe('NatMappingManager UPnP IGD (fake HTTP + fake SSDP only)', () => {
       createUdpSocket: udp.createSocket,
     })
     try {
+      // When a lease is mapped and its SOAP payload inspected
       const lease = await manager.mapPort({ internalPort: 8080, internalAddress: '192.168.1.20', lifetimeSeconds: 600 })
       expect(lease).toEqual({
         protocol: 'upnp',
@@ -319,7 +330,9 @@ describe('NatMappingManager UPnP IGD (fake HTTP + fake SSDP only)', () => {
       expect(await manager.verifyLease(lease, async () => true)).toBe(true)
       expect(manager.publishableEndpoint(lease)).toEqual({ host: '203.0.113.20', port: 8080 })
 
+      // When the lease is revoked
       await manager.revoke(lease)
+      // Then DeletePortMapping omits NewInternalClient and local state and sockets are cleaned up
       expect(upnp.soapActions).toContain('DeletePortMapping')
       const deleteBody = upnp.inputs.find((input) => input.headers.SOAPAction?.includes('DeletePortMapping'))?.body ?? ''
       expect(deleteBody).toContain('<NewExternalPort>8080</NewExternalPort>')
@@ -332,7 +345,8 @@ describe('NatMappingManager UPnP IGD (fake HTTP + fake SSDP only)', () => {
     }
   })
 
-  it('retries permanent lease duration on UPnP 718 and rejects SOAP faults without returning a lease', async () => {
+  it('operator UPnP manager retries permanent lease duration on UPnP 718 and rejects SOAP faults without returning a lease', async () => {
+    // Given a gateway that faults 718 on non-permanent leases then faults 725 on conflict
     const udp = new FakeUdpNetwork()
     const upnp = new FakeUpnpGateway()
     udp.onSend = (packet, socket) => upnp.handleSsdp(packet, socket)
@@ -344,6 +358,7 @@ describe('NatMappingManager UPnP IGD (fake HTTP + fake SSDP only)', () => {
       createUdpSocket: udp.createSocket,
     })
     try {
+      // When a mapping is retried with lifetime 0 and a later conflict occurs
       const lease = await manager.mapPort({ internalPort: 8081, internalAddress: '192.168.1.21' })
       const addBodies = upnp.inputs
         .filter((input) => input.headers.SOAPAction?.includes('AddPortMapping'))
@@ -353,6 +368,7 @@ describe('NatMappingManager UPnP IGD (fake HTTP + fake SSDP only)', () => {
       expect(addBodies[1]).toContain('<NewLeaseDuration>0</NewLeaseDuration>')
       await manager.revoke(lease)
 
+      // Then the retry sends NewLeaseDuration 0 and conflict errors leave no active lease
       upnp.addFaults.push({ code: 725, description: 'Conflict' })
       await expect(manager.mapPort({ internalPort: 8082, internalAddress: '192.168.1.21' })).rejects.toMatchObject({
         code: 'UPNP_FAULT',
@@ -364,7 +380,8 @@ describe('NatMappingManager UPnP IGD (fake HTTP + fake SSDP only)', () => {
     }
   })
 
-  it('does not accept malformed external IP responses or unverified mapAndVerify results', async () => {
+  it('operator UPnP manager does not accept malformed external IP responses or unverified mapAndVerify results', async () => {
+    // Given a fake gateway initially reporting 0.0.0.0 as external IP
     const udp = new FakeUdpNetwork()
     const upnp = new FakeUpnpGateway()
     upnp.externalAddress = '0.0.0.0'
@@ -376,9 +393,11 @@ describe('NatMappingManager UPnP IGD (fake HTTP + fake SSDP only)', () => {
       createUdpSocket: udp.createSocket,
     })
     try {
+      // When probe and mapAndVerify run against malformed or unreachable external endpoints
       expect(await manager.probe({ internalPort: 8083, internalAddress: '192.168.1.22' })).toBeNull()
       expect(manager.activeLeases()).toEqual([])
 
+      // Then neither yields a publishable candidate or retained lease
       upnp.externalAddress = '203.0.113.21'
       await expect(manager.mapAndVerify({
         internalPort: 8084,
@@ -395,7 +414,8 @@ describe('NatMappingManager UPnP IGD (fake HTTP + fake SSDP only)', () => {
 })
 
 describe('NatMappingManager NAT-PMP (fake UDP only)', () => {
-  it('maps external address and TCP port, renews, and revokes with lifetime 0', async () => {
+  it('operator NAT-PMP manager maps external address and TCP port, renews, and revokes with lifetime 0', async () => {
+    // Given a fake NAT-PMP gateway answering external-address and map requests on 192.168.1.1
     const udp = new FakeUdpNetwork()
     const externalRequests: Buffer[] = []
     const mapRequests: Buffer[] = []
@@ -417,16 +437,19 @@ describe('NatMappingManager NAT-PMP (fake UDP only)', () => {
       createUdpSocket: udp.createSocket,
     })
     try {
+      // When a port is mapped and renewed
       const lease = await manager.mapPort({ internalPort: 9000, externalPort: 9000, lifetimeSeconds: 600 })
       expect(lease.externalAddress).toBe('203.0.113.77')
       expect(lease.externalPort).toBe(45001)
       expect(lease.protocol).toBe('nat-pmp')
       expect(externalRequests).toHaveLength(1)
 
+      // Then renewal reuses the external port and expiry advances
       const renewed = await manager.renew(lease)
       expect(mapRequests.at(-1)?.readUInt16BE(6)).toBe(45001)
       expect(renewed.externalPort).toBe(45001)
       expect(renewed.expiresAt).toBeGreaterThan(lease.expiresAt - 1000)
+      // When revoked, a lifetime-0 map request is sent and leases clear
       await manager.revoke(renewed)
       expect(mapRequests.at(-1)?.readUInt32BE(8)).toBe(0)
       expect(manager.activeLeases()).toEqual([])
@@ -435,7 +458,8 @@ describe('NatMappingManager NAT-PMP (fake UDP only)', () => {
     }
   })
 
-  it('rejects NAT-PMP error codes and ignores spoofed-source packets until timeout', async () => {
+  it('operator NAT-PMP manager rejects NAT-PMP error codes and ignores spoofed-source packets until timeout', async () => {
+    // Given a gateway returning NAT-PMP result code 1 and a spoofed-source responder
     const udp = new FakeUdpNetwork()
     udp.onSend = (packet, socket) => {
       if (packet[1] === 0) socket.reply(natPmpExternalReply('0.0.0.0', 1), '192.168.1.1', NAT_PMP_PORT)
@@ -447,6 +471,7 @@ describe('NatMappingManager NAT-PMP (fake UDP only)', () => {
       createUdpSocket: udp.createSocket,
     })
     try {
+      // When mapping and probing run
       await expect(manager.mapPort({ internalPort: 9001 })).rejects.toMatchObject({ code: 'NAT_PMP_RESULT' })
       expect(await manager.probe({ internalPort: 9001 })).toBeNull()
     } finally {
@@ -465,6 +490,7 @@ describe('NatMappingManager NAT-PMP (fake UDP only)', () => {
       createUdpSocket: spoofedUdp.createSocket,
     })
     try {
+      // Then error codes surface as NAT_PMP_RESULT and spoofed sources time out without leases
       await expect(spoofedManager.mapPort({ internalPort: 9002 })).rejects.toMatchObject({ code: 'UDP_TIMEOUT' })
       expect(spoofedManager.activeLeases()).toEqual([])
       expect(spoofedUdp.closedCount).toBe(spoofedUdp.sockets.length)
@@ -473,7 +499,8 @@ describe('NatMappingManager NAT-PMP (fake UDP only)', () => {
     }
   })
 
-  it('enforces deterministic UDP timeout with fake timers', async () => {
+  it('operator NAT-PMP manager enforces deterministic UDP timeout with fake timers', async () => {
+    // Given fake timers and a silent NAT-PMP gateway with requestTimeoutMs 100
     vi.useFakeTimers()
     const udp = new FakeUdpNetwork()
     const manager = new NatMappingManager({
@@ -482,15 +509,18 @@ describe('NatMappingManager NAT-PMP (fake UDP only)', () => {
       requestTimeoutMs: 100,
       createUdpSocket: udp.createSocket,
     })
+    // When fake time advances past the request timeout
     const assertion = expect(manager.mapPort({ internalPort: 9003 })).rejects.toBeInstanceOf(NatMappingError)
     await vi.advanceTimersByTimeAsync(0)
     await vi.advanceTimersByTimeAsync(101)
+    // Then the mapping rejects with NatMappingError and closes its socket
     await assertion
     expect(udp.closedCount).toBe(1)
     manager.close()
   })
 
-  it('renews automatically before expiry and drops expired leases when renewal fails', async () => {
+  it('operator NAT-PMP manager renews automatically before expiry and drops expired leases when renewal fails', async () => {
+    // Given fake system time and a NAT-PMP gateway with auto-renewal before expiry
     vi.useFakeTimers()
     vi.setSystemTime(1_800_000_000_000)
     const udp = new FakeUdpNetwork()
@@ -512,20 +542,26 @@ describe('NatMappingManager NAT-PMP (fake UDP only)', () => {
       maxRenewFailures: 1,
       createUdpSocket: udp.createSocket,
     })
+    // When a 60s lease is mapped and externally verified
     const lease = await manager.mapPort({ internalPort: 9004 })
     expect(lease.expiresAt).toBe(1_800_000_060_000)
     await manager.verifyLease(lease, async () => true)
-    expect(manager.publishableEndpoint(lease)).not.toBeNull()
+    // Then its publishable WAN endpoint matches the gateway mapping
+    expect(manager.publishableEndpoint(lease)).toEqual({ host: '203.0.113.99', port: 47000 })
 
+    // When time advances past the renewal threshold
     await vi.advanceTimersByTimeAsync(40_000)
     const renewed = manager.activeLeases()[0]
+    // Then the lease is renewed in place and stays publishable
     expect(renewed?.expiresAt).toBe(1_800_000_100_000)
-    expect(manager.publishableEndpoint(renewed as MappingLease)).not.toBeNull()
+    expect(manager.publishableEndpoint(renewed as MappingLease)).toEqual({ host: '203.0.113.99', port: 47000 })
 
+    // When renewal fails and the lease lifetime expires
     failMapping = true
     await vi.advanceTimersByTimeAsync(40_000)
     expect(manager.activeLeases()).toHaveLength(1)
     await vi.advanceTimersByTimeAsync(20_001)
+    // Then expired lease is removed and no longer publishable
     expect(manager.activeLeases()).toEqual([])
     expect(manager.publishableEndpoint(renewed as MappingLease)).toBeNull()
     manager.close()
@@ -533,7 +569,8 @@ describe('NatMappingManager NAT-PMP (fake UDP only)', () => {
 })
 
 describe('NatMappingManager PCP MAP (fake UDP only)', () => {
-  it('maps with nonce and assigned external port, renews with same nonce, and invalidates candidate when port changes', async () => {
+  it('operator PCP manager maps with nonce and assigned external port, renews with same nonce, and invalidates candidate when port changes', async () => {
+    // Given a fake PCP gateway whose assigned external port can change between renewals
     const udp = new FakeUdpNetwork()
     const mapRequests: Buffer[] = []
     let nextExternalPort = 52000
@@ -552,6 +589,7 @@ describe('NatMappingManager PCP MAP (fake UDP only)', () => {
       createUdpSocket: udp.createSocket,
     })
     try {
+      // When a lease is mapped with a suggested port that the gateway reassigns
       const lease = await manager.mapPort({
         internalPort: 8088,
         externalPort: 8088,
@@ -566,17 +604,20 @@ describe('NatMappingManager PCP MAP (fake UDP only)', () => {
       expect(await manager.verifyLease(lease, async () => true)).toBe(true)
       expect(manager.publishableEndpoint(lease)).toEqual({ host: '203.0.113.60', port: 52000 })
 
+      // Then verification publishes the assigned port and same-port renewal keeps its nonce
       const samePortRenewed = await manager.renew(lease)
       expect(mapRequests[1]?.subarray(24, 36).equals(firstNonce as Buffer)).toBe(true)
       expect(mapRequests[1]?.readUInt16BE(42)).toBe(52000)
       expect(manager.publishableEndpoint(samePortRenewed)).toEqual({ host: '203.0.113.60', port: 52000 })
 
+      // When a renewal returns a different external port
       nextExternalPort = 52001
       const changed = await manager.renew(samePortRenewed)
       expect(changed.externalPort).toBe(52001)
       expect(manager.publishableEndpoint(changed)).toBeNull()
       expect(manager.publishableEndpoint(samePortRenewed)).toBeNull()
 
+      // Then stale and changed candidates are unpublished and revocation sends lifetime 0
       await manager.revoke(changed)
       expect(mapRequests.at(-1)?.readUInt32BE(4)).toBe(0)
       expect(manager.activeLeases()).toEqual([])
@@ -585,7 +626,8 @@ describe('NatMappingManager PCP MAP (fake UDP only)', () => {
     }
   })
 
-  it('rejects PCP nonce mismatch and PCP result errors without emitting leases', async () => {
+  it('operator PCP manager rejects PCP nonce mismatch and PCP result errors without emitting leases', async () => {
+    // Given a PCP gateway returning a corrupt nonce then result code 11
     const udp = new FakeUdpNetwork()
     let corruptNonce = true
     udp.onSend = (packet, socket) => {
@@ -601,8 +643,10 @@ describe('NatMappingManager PCP MAP (fake UDP only)', () => {
       createUdpSocket: udp.createSocket,
     })
     try {
+      // When mapPort and probe run
       await expect(manager.mapPort({ internalPort: 8090 })).rejects.toMatchObject({ code: 'PCP_NONCE' })
       corruptNonce = false
+      // Then neither returns nor retains a lease
       expect(await manager.probe({ internalPort: 8090 })).toBeNull()
       expect(manager.activeLeases()).toEqual([])
     } finally {
@@ -610,7 +654,8 @@ describe('NatMappingManager PCP MAP (fake UDP only)', () => {
     }
   })
 
-  it('falls back from failed UPnP to NAT-PMP with a bounded provider set', async () => {
+  it('operator NAT manager falls back from failed UPnP to NAT-PMP with a bounded provider set', async () => {
+    // Given UPnP returning SOAP fault 402 while NAT-PMP on 192.168.1.1 answers successfully
     const udp = new FakeUdpNetwork()
     const upnp = new FakeUpnpGateway()
     upnp.addFaults.push({ code: 402, description: 'Out of Memory' })
@@ -631,7 +676,9 @@ describe('NatMappingManager PCP MAP (fake UDP only)', () => {
       createUdpSocket: udp.createSocket,
     })
     try {
+      // When mapPort attempts providers with maxAttempts 2
       const lease = await manager.mapPort({ internalPort: 5151, internalAddress: '192.168.1.50' })
+      // Then NAT-PMP lease is produced and remains unverified/unpublishable until external check
       expect(lease.protocol).toBe('nat-pmp')
       expect(lease.externalPort).toBe(5151)
       // Round-robin attempt order puts PCP before a second gateway/UPnP target.

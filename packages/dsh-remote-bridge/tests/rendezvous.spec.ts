@@ -551,11 +551,13 @@ describe('rendezvous publisher and lifecycle', () => {
   })
 
   it('operator clears claimed lease and read token together on PUT auth-failed and recovers on next run', async () => {
+    // Given a claimed lease and published bundle where the next PUT is refused with auth-failed
     const { relay, url } = await FakeGoRelay.start()
     cleanups.push(() => relay.close())
     const { publisher } = await setupStack(relay, url)
     expect((await publisher.runNow()).ok).toBe(true)
     relay.nextPutStatus = { status: 403, error: 'auth-failed' }
+    // When the refused publish runs and the publisher runs once more
     const failed = await publisher.runNow()
     const stateAfterFailure = {
       claimed: publisher.leaseClaimed,
@@ -563,6 +565,7 @@ describe('rendezvous publisher and lifecycle', () => {
       expiry: publisher.readTokenExpiresAt,
     }
     const recovered = await publisher.runNow()
+    // Then the failed run cleared claimed lease and read token together and the next run recovered
     expect(failed).toMatchObject({ ok: false, status: 403, error: 'auth-failed' })
     expect(stateAfterFailure).toEqual({ claimed: false, token: undefined, expiry: undefined })
     expect(recovered.ok).toBe(true)
@@ -570,6 +573,7 @@ describe('rendezvous publisher and lifecycle', () => {
   })
 
   it('operator sends claim and release to configured leaseControlUrl while publishing bundles to baseUrl', async () => {
+    // Given a fetch recorder and a publisher configured with separate leaseControlUrl and baseUrl
     const calls: { method: string; url: string }[] = []
     const fetchFn: typeof fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
@@ -613,8 +617,10 @@ describe('rendezvous publisher and lifecycle', () => {
       fetchFn,
       log: () => {},
     })
+    // When publishing one bundle and then stopping the publisher
     const published = await publisher.runNow()
     await publisher.stop()
+    // Then claim and release hit leaseControlUrl while the bundle PUT hits baseUrl
     expect(published.ok).toBe(true)
     expect(calls.map(item => `${item.method} ${item.url}`)).toEqual([
       'PUT http://127.0.0.1:18790/lease-control/claim',
@@ -624,6 +630,7 @@ describe('rendezvous publisher and lifecycle', () => {
   })
 
   it('operator reuses relayClaimRetryOf so tier-required claims back off for hours instead of minutes', async () => {
+    // Given a publisher on manual timers whose claim is answered with tier-required 403
     const timers = new ManualTimers()
     let claimCount = 0
     const fetchFn: typeof fetch = async input => {
@@ -650,15 +657,18 @@ describe('rendezvous publisher and lifecycle', () => {
       log: () => {},
     })
     cleanups.push(() => probing.stop())
+    // When started and the first claim attempt settles without another timer tick
     probing.start()
     timers.runOne()
     await flushUntil(() => probing.lastError === 'tier-required')
     for (let i = 0; i < 5; i += 1) await new Promise<void>(resolve => { setImmediate(resolve) })
+    // Then only one claim was sent and the next retry uses the multi-hour tier delay
     expect(claimCount).toBe(1)
     expect(timers.activeDelays()).toEqual([CLAIM_TIER_REQUIRED_DELAY_MS])
   })
 
   it('operator halts automatic re-claim after a non-retryable 403 claim refusal', async () => {
+    // Given a publisher on manual timers whose claim is answered with auth-failed 403
     const timers = new ManualTimers()
     let claimCount = 0
     const fetchFn: typeof fetch = async () => {
@@ -679,10 +689,12 @@ describe('rendezvous publisher and lifecycle', () => {
       log: () => {},
     })
     cleanups.push(() => probing.stop())
+    // When started and the refused claim settles without another timer tick
     probing.start()
     timers.runOne()
     await flushUntil(() => probing.lastError === 'auth-failed')
     for (let i = 0; i < 5; i += 1) await new Promise<void>(resolve => { setImmediate(resolve) })
+    // Then only one claim was sent and no retry timer remains scheduled
     expect(claimCount).toBe(1)
     expect(timers.activeDelays()).toEqual([])
   })
