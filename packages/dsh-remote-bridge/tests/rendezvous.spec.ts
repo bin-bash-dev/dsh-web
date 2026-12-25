@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { verifyEs256 } from '../src/core/crypto.ts'
 import { canonicalTransportJson, transportSigningBytes, type TransportBundle } from '../src/core/transport.ts'
+import { CLAIM_TIER_REQUIRED_DELAY_MS } from '../src/host/relay-control.ts'
 import { HostTransportGateway } from '../src/host/host-transport.ts'
 import {
   RendezvousPublisher,
@@ -27,9 +28,18 @@ interface StoredBundle {
   bootId: string
   generation: number
   expiresAt: number
-  contentHash: string
+  catalogHash: string
   readTokenSha: string
   readTokenExpiresAt: number
+}
+
+function catalogHashOf(bundle: TransportBundle): string {
+  return createHash('sha256').update(canonicalTransportJson({
+    version: bundle.version,
+    hostIdentity: bundle.hostIdentity,
+    capabilities: bundle.capabilities,
+    candidates: bundle.candidates,
+  })).digest('hex')
 }
 
 interface RecordedRequest {
@@ -158,27 +168,24 @@ class FakeGoRelay {
         send(403, { error: 'bad-signature' })
         return
       }
-      const unsigned = { ...bundle } as Record<string, unknown>
-      delete unsigned.sig
-      const contentHash = createHash('sha256').update(canonicalTransportJson(unsigned)).digest('hex')
+      const catalogHash = catalogHashOf(bundle)
       const existing = this.bundles.get(pathId)
       if (existing !== undefined && existing.expiresAt > this.nowMs && existing.leaseId !== leaseId) {
         send(403, { error: 'lease-mismatch' })
         return
       }
-      const customToken = req.headers['x-rendezvous-read-token']
-      const custom = typeof customToken === 'string' && customToken !== '' ? customToken : undefined
-      if (existing !== undefined && existing.bootId === bundle.bootId && existing.generation === bundle.generation) {
-        if (existing.contentHash !== contentHash) {
+      if (existing !== undefined && existing.bootId === bundle.bootId) {
+        if (bundle.generation < existing.generation) {
+          send(409, { error: 'generation-rollback' })
+          return
+        }
+        if (existing.generation === bundle.generation && existing.catalogHash !== catalogHash) {
           send(409, { error: 'equivocation' })
           return
         }
-        const reply: Record<string, unknown> = { ok: true, hostIdentity: pathId, generation: bundle.generation, expiresAt: bundle.expiresAt }
-        if (existing.readTokenExpiresAt > this.nowMs) reply.readTokenExpiresAt = existing.readTokenExpiresAt
-        this.lastPutReply = reply
-        send(200, reply)
-        return
       }
+      const customToken = req.headers['x-rendezvous-read-token']
+      const custom = typeof customToken === 'string' && customToken !== '' ? customToken : undefined
       let readToken: string | undefined
       let readTokenSha: string
       let readTokenExpiresAt: number
@@ -203,7 +210,7 @@ class FakeGoRelay {
         bootId: bundle.bootId,
         generation: bundle.generation,
         expiresAt: bundle.expiresAt,
-        contentHash,
+        catalogHash,
         readTokenSha,
         readTokenExpiresAt,
       })
@@ -283,7 +290,11 @@ afterEach(async () => {
   for (const dispose of cleanups.splice(0).reverse()) await dispose()
 })
 
-async function setupStack(relay: FakeGoRelay, url: string, options: { timers?: ManualTimers; publishIntervalMs?: number } = {}) {
+async function setupStack(relay: FakeGoRelay, url: string, options: {
+  timers?: ManualTimers
+  publishIntervalMs?: number
+  leaseControlUrl?: string
+} = {}) {
   const dir = tempDir()
   const roster = new DeviceRoster({ file: join(dir, 'devices.json') })
   const bare = makeBareHub({ roster })
@@ -302,6 +313,7 @@ async function setupStack(relay: FakeGoRelay, url: string, options: { timers?: M
     bundle: forceFresh => gateway.bundle(forceFresh),
     now: () => relay.nowMs,
     log: () => {},
+    ...(options.leaseControlUrl === undefined ? {} : { leaseControlUrl: options.leaseControlUrl }),
     ...(options.timers === undefined ? {} : { timerFn: options.timers.timerFn, clearTimerFn: options.timers.clearTimerFn }),
     ...(options.publishIntervalMs === undefined ? {} : { publishIntervalMs: options.publishIntervalMs }),
   })
@@ -360,22 +372,26 @@ describe('rendezvous publisher and lifecycle', () => {
     expect('observed' in (fetched ?? {})).toBe(false)
   })
 
-  it('operator keeps the same readToken and server expiry on normal refresh without a rotation header', async () => {
-    // Given a first successful publish
+  it('operator renews snapshot expiry in the same generation and keeps readToken on normal refresh', async () => {
+    // Given a first successful publish with generation 1
     const { relay, url } = await FakeGoRelay.start()
     cleanups.push(() => relay.close())
-    const { publisher } = await setupStack(relay, url)
-    await publisher.runNow()
+    const { gateway, publisher } = await setupStack(relay, url)
+    const first = await publisher.runNow()
+    const firstBundle = relay.bundles.get(gateway.hostIdentity ?? '')
     const tokenAfterFirst = publisher.readToken
     const expiryAfterFirst = publisher.readTokenExpiresAt
     // When a normal refresh runs well before token expiry
     relay.nowMs += 60_000
     const second = await publisher.runNow()
+    const renewedBundle = relay.bundles.get(gateway.hostIdentity ?? '')
     const puts = relay.requests.filter(item => item.method === 'PUT' && item.path.startsWith('/rendezvous/'))
     const secondHeaders = puts[1]?.headers ?? {}
-    // Then generation advanced, no custom rotation header was sent, and token/expiry were preserved
+    // Then generation and readToken stay unchanged while server-side snapshot expiry advances
     expect(second.ok).toBe(true)
-    expect(second.generation).toBeGreaterThan(1)
+    expect(second.generation).toBe(first.generation)
+    expect(renewedBundle?.expiresAt).toBe(relay.nowMs + 60_000)
+    expect(renewedBundle?.expiresAt).toBeGreaterThan(firstBundle?.expiresAt ?? 0)
     expect(secondHeaders['x-rendezvous-read-token']).toBeUndefined()
     expect(relay.lastPutReply?.readToken).toBeUndefined()
     expect(relay.lastPutReply?.readTokenExpiresAt).toBe(expiryAfterFirst)
@@ -480,12 +496,194 @@ describe('rendezvous publisher and lifecycle', () => {
     // When the lease is marked released on the server and the publisher publishes twice
     stored.releasedAt = relay.nowMs
     const stale = await publisher.runNow()
+    const claimedAfterStale = publisher.leaseClaimed
+    const tokenAfterStale = publisher.readToken
     const recovered = await publisher.runNow()
-    // Then the first sees lease-stale, the next run re-claims the lease and publishes again
+    // Then lease-stale drops stale lease and read-token state, and the next run re-claims and publishes
     expect(first.ok).toBe(true)
     expect(stale).toMatchObject({ ok: false, status: 403, error: 'lease-stale' })
+    expect(claimedAfterStale).toBe(false)
+    expect(tokenAfterStale).toBeUndefined()
     expect(recovered.ok).toBe(true)
+    expect(publisher.leaseClaimed).toBe(true)
     expect(relay.leases.get(leaseId)?.releasedAt).toBeNull()
     expect(publisher.lastError).toBeUndefined()
+  })
+
+  it('operator refuses a non-HTTPS public lease control URL before sending lease credentials', () => {
+    // Given a loopback rendezvous base paired with a public plaintext lease control URL
+    const dir = tempDir()
+    // When the publisher options are validated at construction
+    const build = (): RendezvousPublisher => new RendezvousPublisher({
+      baseUrl: 'http://127.0.0.1:18789',
+      leaseControlUrl: 'http://relay.example.com/v1/relay',
+      leaseFile: join(dir, 'rendezvous-lease.json'),
+      port: () => 12345,
+      bundle: () => undefined,
+      log: () => {},
+    })
+    // Then construction fails closed instead of ever transmitting the lease secret in cleartext
+    expect(build).toThrow(/lease control URL/)
+  })
+
+  it('operator clears both readToken and expiry on a 401 self-read and rotates a fresh token on the next publish', async () => {
+    // Given a published bundle whose server-side read token has expired
+    const { relay, url } = await FakeGoRelay.start()
+    cleanups.push(() => relay.close())
+    const { gateway, publisher } = await setupStack(relay, url)
+    await publisher.runNow()
+    const stored = relay.bundles.get(gateway.hostIdentity ?? '')
+    if (stored === undefined) throw new Error('stored bundle missing')
+    stored.readTokenExpiresAt = relay.nowMs - 1
+    // When the publisher self-reads and then runs a scheduled publish
+    const selfRead = await publisher.readPublishedBundle()
+    const clearedToken = publisher.readToken
+    const clearedExpiry = publisher.readTokenExpiresAt
+    const republished = await publisher.runNow()
+    // Then 401 clears both fields and the next publish rotates a fresh working read token
+    expect(selfRead).toBeUndefined()
+    expect(clearedToken).toBeUndefined()
+    expect(clearedExpiry).toBeUndefined()
+    expect(republished.ok).toBe(true)
+    expect(republished.generation).toBe(gateway.generation)
+    expect(publisher.readToken?.length).toBe(43)
+    expect(await publisher.readPublishedBundle()).toBeInstanceOf(Object)
+  })
+
+  it('operator clears claimed lease and read token together on PUT auth-failed and recovers on next run', async () => {
+    const { relay, url } = await FakeGoRelay.start()
+    cleanups.push(() => relay.close())
+    const { publisher } = await setupStack(relay, url)
+    expect((await publisher.runNow()).ok).toBe(true)
+    relay.nextPutStatus = { status: 403, error: 'auth-failed' }
+    const failed = await publisher.runNow()
+    const stateAfterFailure = {
+      claimed: publisher.leaseClaimed,
+      token: publisher.readToken,
+      expiry: publisher.readTokenExpiresAt,
+    }
+    const recovered = await publisher.runNow()
+    expect(failed).toMatchObject({ ok: false, status: 403, error: 'auth-failed' })
+    expect(stateAfterFailure).toEqual({ claimed: false, token: undefined, expiry: undefined })
+    expect(recovered.ok).toBe(true)
+    expect(publisher.leaseClaimed).toBe(true)
+  })
+
+  it('operator sends claim and release to configured leaseControlUrl while publishing bundles to baseUrl', async () => {
+    const calls: { method: string; url: string }[] = []
+    const fetchFn: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      const method = init?.method ?? 'GET'
+      calls.push({ method, url })
+      if (url.endsWith('/lease-control/claim')) {
+        return new Response(JSON.stringify({
+          mode: 'bridge',
+          hostname: 'lease.relay.test',
+          bridge: { endpoint: 'wss://lease.relay.test/c', instance: 'lease', credential: 'lease-secret' },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.endsWith('/lease-control/release')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response(JSON.stringify({
+        ok: true,
+        readToken: randomBytes(32).toString('base64url'),
+        readTokenExpiresAt: Date.now() + 86_400_000,
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    const dir = tempDir()
+    const publisher = new RendezvousPublisher({
+      baseUrl: 'http://127.0.0.1:18789',
+      leaseControlUrl: 'http://127.0.0.1:18790/lease-control/',
+      leaseFile: join(dir, 'rendezvous-lease.json'),
+      port: () => 54321,
+      bundle: () => ({
+        version: 1,
+        hostIdentity: 'h'.repeat(43),
+        hostPublicKey: 'k',
+        bootId: 'b',
+        generation: 1,
+        issuedAt: 1,
+        expiresAt: 2,
+        capabilities: ['transport.p2p.v1'],
+        candidates: [],
+        nonce: 'n',
+        sig: 's',
+      }),
+      fetchFn,
+      log: () => {},
+    })
+    const published = await publisher.runNow()
+    await publisher.stop()
+    expect(published.ok).toBe(true)
+    expect(calls.map(item => `${item.method} ${item.url}`)).toEqual([
+      'PUT http://127.0.0.1:18790/lease-control/claim',
+      'PUT http://127.0.0.1:18789/rendezvous/v1/bundles/' + 'h'.repeat(43),
+      'POST http://127.0.0.1:18790/lease-control/release',
+    ])
+  })
+
+  it('operator reuses relayClaimRetryOf so tier-required claims back off for hours instead of minutes', async () => {
+    const timers = new ManualTimers()
+    let claimCount = 0
+    const fetchFn: typeof fetch = async input => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url.endsWith('/claim')) {
+        claimCount += 1
+        return new Response(JSON.stringify({ error: 'tier-required' }), {
+          status: 403,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      throw new Error('unexpected non-claim request: ' + url)
+    }
+    const probing = new RendezvousPublisher({
+      baseUrl: 'http://127.0.0.1:18789',
+      leaseFile: join(tempDir(), 'rendezvous-lease.json'),
+      port: () => 54321,
+      bundle: () => ({}) as unknown as TransportBundle,
+      fetchFn,
+      timerFn: timers.timerFn,
+      clearTimerFn: timers.clearTimerFn,
+      retryBaseMs: 5_000,
+      retryMaxMs: 60_000,
+      log: () => {},
+    })
+    cleanups.push(() => probing.stop())
+    probing.start()
+    timers.runOne()
+    await flushUntil(() => probing.lastError === 'tier-required')
+    for (let i = 0; i < 5; i += 1) await new Promise<void>(resolve => { setImmediate(resolve) })
+    expect(claimCount).toBe(1)
+    expect(timers.activeDelays()).toEqual([CLAIM_TIER_REQUIRED_DELAY_MS])
+  })
+
+  it('operator halts automatic re-claim after a non-retryable 403 claim refusal', async () => {
+    const timers = new ManualTimers()
+    let claimCount = 0
+    const fetchFn: typeof fetch = async () => {
+      claimCount += 1
+      return new Response(JSON.stringify({ error: 'auth-failed' }), {
+        status: 403,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    const probing = new RendezvousPublisher({
+      baseUrl: 'http://127.0.0.1:18789',
+      leaseFile: join(tempDir(), 'rendezvous-lease.json'),
+      port: () => 54321,
+      bundle: () => ({}) as unknown as TransportBundle,
+      fetchFn,
+      timerFn: timers.timerFn,
+      clearTimerFn: timers.clearTimerFn,
+      log: () => {},
+    })
+    cleanups.push(() => probing.stop())
+    probing.start()
+    timers.runOne()
+    await flushUntil(() => probing.lastError === 'auth-failed')
+    for (let i = 0; i < 5; i += 1) await new Promise<void>(resolve => { setImmediate(resolve) })
+    expect(claimCount).toBe(1)
+    expect(timers.activeDelays()).toEqual([])
   })
 })

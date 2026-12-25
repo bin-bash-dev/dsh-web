@@ -187,8 +187,12 @@ export function candidateIdOf(candidate: Omit<TransportCandidate, 'candidateId'>
 
 export function hostCandidateForOrigin(origin: string): TransportCandidate | undefined {
   const parsed = parseCanonicalWsOrigin(origin)
-  if (parsed === undefined || parsed.family === 'any') return undefined
-  if (!isPublishableDirectAddress(parsed.family, parsed.hostname)) return undefined
+  if (parsed === undefined) return undefined
+  if (parsed.family === 'any') {
+    if (parsed.scheme !== 'wss') return undefined
+  } else if (!isPublishableDirectAddress(parsed.family, parsed.hostname)) {
+    return undefined
+  }
   const tier = canonicalHostTier(parsed)
   if (tier === undefined) return undefined
   const draft = {

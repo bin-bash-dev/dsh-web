@@ -118,16 +118,29 @@ describe('transport bundle model and identity', () => {
     expect(hostCandidateForOrigin('ws://192.168.31.220:50813')?.candidateId).toBe(lan?.candidateId)
   })
 
-  it('operator maps public wss origins to tier 1 and refuses plaintext public ws', () => {
-    // Given a non-LAN address and a DNS name
+  it('operator maps public and DNS wss origins to tier 1 and refuses plaintext public ws', () => {
+    // Given non-LAN IP addresses and a canonical DNS name
     // When origins are converted to direct host candidates
     const wanTls = hostCandidateForOrigin('wss://203.0.113.10:8443')
+    const dnsTls = hostCandidateForOrigin('wss://node.example.com:443')
     const wanPlain = hostCandidateForOrigin('ws://203.0.113.10:8443')
-    // Then only wss is publishable as tier 1 and DNS names stay outside direct IP candidates
+    const dnsPlain = hostCandidateForOrigin('ws://node.example.com:443')
+    // Then both IP and DNS wss are publishable as tier 1 with matching addressFamily, while plaintext ws is refused
     expect(wanTls).toMatchObject({ tier: 1, addressFamily: 'ipv4', origin: 'wss://203.0.113.10:8443' })
+    expect(dnsTls).toMatchObject({
+      candidateType: 'host',
+      tier: 1,
+      addressFamily: 'any',
+      transport: 'tcp',
+      carrier: 'websocket',
+      tcpMode: 'passive',
+      origin: 'wss://node.example.com:443',
+    })
+    expect(dnsTls?.candidateId).toMatch(/^[A-Za-z0-9_-]{22}$/)
+    expect(candidateIdOf(dnsTls as NonNullable<typeof dnsTls>)).toBe(dnsTls?.candidateId)
     expect(wanPlain).toBeUndefined()
-    expect(parseCanonicalWsOrigin('wss://node.example.com:443')?.family).toBe('any')
-    expect(hostCandidateForOrigin('wss://node.example.com:443')).toBeUndefined()
+    expect(dnsPlain).toBeUndefined()
+    expect(parseCanonicalWsOrigin('wss://node.example.com:443')).toMatchObject({ family: 'any', hostname: 'node.example.com', port: 443 })
   })
 
   it('operator rejects origins carrying paths, credentials, loops, wildcards, or non-canonical ports', () => {
@@ -150,6 +163,19 @@ describe('transport bundle model and identity', () => {
       'wss://[2001:0db8:0:0:0:0:0:1]:443',
       'wss://UPPER.example.com:443',
       'ws://example.com.:443',
+      'ws://node.example.com:8080',
+      'wss://node.example.com:08080',
+      'wss://node.example.com',
+      'wss://node.example.com:0',
+      'wss://node.example.com:65536',
+      'wss://node.example.com:443/',
+      'wss://node.example.com:443/path',
+      'wss://user:pw@node.example.com:443',
+      'wss://node.example.com:443?token=x',
+      'wss://node.example.com:443#frag',
+      'wss://-bad.example.com:443',
+      'wss://bad-.example.com:443',
+      'wss://node..example.com:443',
     ]
     // When each origin is offered to the host candidate builder
     // Then all are rejected

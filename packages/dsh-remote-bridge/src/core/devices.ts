@@ -51,6 +51,7 @@ export interface DeviceRecord {
   readonly lastSeenAt: number
   readonly push?: PushRegistration
   readonly relay?: RelayGrant
+  readonly securePinned?: boolean
 }
 
 interface StoredDevice extends DeviceRecord {
@@ -240,7 +241,7 @@ export class DeviceRoster {
         await this.#persist()
         return { deviceId, deviceToken: token }
       }
-      const { tokenHash: _retired, ...kept } = survivor
+      const { tokenHash: _retired, securePinned: _pin, ...kept } = survivor
       this.#devices.set(hash, { ...kept, lastSeenAt: now, tokenHash: hash })
       await this.#persist()
       return { deviceId: kept.deviceId, deviceToken: token }
@@ -295,6 +296,20 @@ export class DeviceRoster {
 
 
 
+
+  markSecurePinned(deviceId: string): Promise<boolean> {
+    return this.#enqueue(async () => {
+      await this.#syncExternalRemovals()
+      for (const [hash, row] of this.#devices) {
+        if (row.deviceId !== deviceId) continue
+        if (row.securePinned === true) return true
+        this.#devices.set(hash, { ...row, securePinned: true })
+        await this.#persist()
+        return true
+      }
+      return false
+    })
+  }
 
   setRelayGrant(deviceId: string, grant: string): Promise<boolean> {
     return this.#enqueue(async () => {
@@ -528,9 +543,10 @@ export class DeviceRoster {
 
 
 
-      const { push: raw, relay: rawRelay, ...rest } = row as StoredDevice & {
+      const { push: raw, relay: rawRelay, securePinned: rawSecurePinned, ...rest } = row as StoredDevice & {
         readonly push?: unknown
         readonly relay?: unknown
+        readonly securePinned?: unknown
       }
       const push = pushOf(raw, this.#log)
       const relay = relayOf(rawRelay, this.#log)
@@ -538,6 +554,7 @@ export class DeviceRoster {
         ...rest,
         ...(push === undefined ? {} : { push }),
         ...(relay === undefined ? {} : { relay }),
+        ...(rawSecurePinned === true ? { securePinned: true } : {}),
       })
     }
     this.#hasPersisted = true

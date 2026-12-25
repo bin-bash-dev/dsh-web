@@ -45,6 +45,11 @@ describe('配置面沿用老插件的字段名与缺省值', () => {
       transportTlsCertPath: undefined,
       rendezvous: true,
       rendezvousUrl: undefined,
+      leaseControlUrl: undefined,
+      transportMdns: false,
+      transportNat: false,
+      transportUdpDiagnostics: false,
+      transportStunServers: [],
     })
   })
 
@@ -87,6 +92,11 @@ describe('配置面沿用老插件的字段名与缺省值', () => {
       transportTlsCertPath: undefined,
       rendezvous: true,
       rendezvousUrl: undefined,
+      leaseControlUrl: undefined,
+      transportMdns: false,
+      transportNat: false,
+      transportUdpDiagnostics: false,
+      transportStunServers: [],
     })
   })
 

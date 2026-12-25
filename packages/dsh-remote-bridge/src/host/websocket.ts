@@ -3,6 +3,7 @@ import type { IncomingMessage } from 'node:http'
 import type { Duplex } from 'node:stream'
 import type { BridgeTransport, ConnectionAuth } from '../core/connection.ts'
 import { MAX_FRAME_BYTES, outboundPayloadOf } from '../core/envelope.ts'
+import { SECURE_MAX_RECORD_FRAME_BYTES, SECURE_SESSION_VERSION, WSEC_MAGIC, WSEC_MSG_ENCRYPTED_RECORD } from '../core/secure-session.ts'
 import type { BridgeHub } from '../core/hub.ts'
 import type { DeviceRoster } from '../core/devices.ts'
 import {
@@ -22,8 +23,35 @@ import {
   parseClientFrame,
   webSocketAccept,
 } from '../core/ws-frames.ts'
+import { BoundedSerialSendQueue, CLOSE_TRY_AGAIN_LATER, OutboundBackpressureError, type BackpressureAction } from './send-queue.ts'
+
+export type { BackpressureAction } from './send-queue.ts'
+export { OutboundBackpressureError, CLOSE_TRY_AGAIN_LATER } from './send-queue.ts'
+
+export interface WebSocketCarrierOptions {
+  readonly softFrames?: number
+  readonly softBytes?: number
+  readonly hardFrames?: number
+  readonly hardBytes?: number
+  readonly slowTimeoutMs?: number
+  readonly now?: () => number
+  readonly onBackpressure?: (action: BackpressureAction) => void
+}
+
+function isPriorityOutboundText(text: string): boolean {
+  return text.length <= 256 && /^\{\s*"t"\s*:\s*"pong"\s*[,}]/.test(text)
+}
+
+function isWsecHandshakeBinary(data: Uint8Array): boolean {
+  if (data.byteLength < 6) return false
+  for (let index = 0; index < 4; index += 1) {
+    if (data[index] !== WSEC_MAGIC[index]) return false
+  }
+  return data[4] === SECURE_SESSION_VERSION && data[5] !== WSEC_MSG_ENCRYPTED_RECORD
+}
 
 const CLOSE_NORMAL = 1000
+const WS_MAX_MESSAGE_BYTES = Math.max(MAX_FRAME_BYTES, SECURE_MAX_RECORD_FRAME_BYTES)
 
 export const PENDING_MESSAGE_LIMIT = 32
 
@@ -138,7 +166,13 @@ export function createBridgeUpgradeHandler(
     }
     const token = presentedTokenOf(req)
     const device = token === undefined ? undefined : roster.authenticate(token)
-    const auth: ConnectionAuth | undefined = device === undefined ? undefined : { deviceId: device.deviceId }
+    const auth: ConnectionAuth | undefined = device === undefined
+      ? undefined
+      : {
+        deviceId: device.deviceId,
+        ...(device.pubKey === '' ? {} : { devicePubKey: device.pubKey }),
+        ...(device.securePinned === true ? { securePinned: true } : {}),
+      }
     serveUpgrade({
       socket,
       secWebSocketKey: key,
@@ -156,6 +190,7 @@ export function serveUpgrade(handoff: UpgradeHandoff): WebSocketCarrier {
   carrier.handshake(secWebSocketKey)
   const connection = hub.attach(carrier, auth)
   carrier.onMessage(text => { void connection.handleText(text) })
+  carrier.onBinary(data => { connection.handleBinary(data) })
   carrier.onClose(() => { hub.detach(connection) })
   if (head.length > 0) carrier.feed(head)
   return carrier
@@ -180,14 +215,30 @@ export class WebSocketCarrier implements BridgeTransport {
   #opened = false
   #closed = false
   #onMessage: ((text: string) => void) | undefined
+  #onBinary: ((data: Uint8Array) => void) | undefined
   #onClose: (() => void) | undefined
 
   #deflate = false
 
   readonly #pending: string[] = []
 
-  constructor(socket: Duplex) {
+  readonly #sendQueue: BoundedSerialSendQueue
+  #droppedUncommitted = 0
+
+  constructor(socket: Duplex, options: WebSocketCarrierOptions = {}) {
     this.#socket = socket
+    this.#sendQueue = new BoundedSerialSendQueue({
+      socket,
+      closeTransport: (code, reason) => { this.close(code, reason) },
+      ...(options.softFrames !== undefined ? { softFrames: options.softFrames } : {}),
+      ...(options.softBytes !== undefined ? { softBytes: options.softBytes } : {}),
+      ...(options.hardFrames !== undefined ? { hardFrames: options.hardFrames } : {}),
+      ...(options.hardBytes !== undefined ? { hardBytes: options.hardBytes } : {}),
+      ...(options.slowTimeoutMs !== undefined ? { slowTimeoutMs: options.slowTimeoutMs } : {}),
+      ...(options.now !== undefined ? { now: options.now } : {}),
+      onDroppedUncommitted: (count) => { this.#droppedUncommitted += count },
+      ...(options.onBackpressure !== undefined ? { onBackpressure: options.onBackpressure } : {}),
+    })
     // Subscribe before the handshake so post-upgrade frames cannot remain unread in the socket buffer.
 
 
@@ -220,6 +271,11 @@ export class WebSocketCarrier implements BridgeTransport {
   }
 
 
+  onBinary(handler: (data: Uint8Array) => void): void {
+    this.#onBinary = handler
+  }
+
+
   onClose(handler: () => void): void {
     this.#onClose = handler
   }
@@ -247,14 +303,14 @@ export class WebSocketCarrier implements BridgeTransport {
     if (len7 === 126) {
       if (this.#queuedBytes < 4) return Number.POSITIVE_INFINITY
       const len16 = (this.#peekByte(2) << 8) | this.#peekByte(3)
-      if (len16 > MAX_FRAME_BYTES) return 4
+      if (len16 > WS_MAX_MESSAGE_BYTES) return 4
       return 8 + len16
     }
     if (this.#queuedBytes < 10) return Number.POSITIVE_INFINITY
     const hi = ((this.#peekByte(2) * 0x1000000) + ((this.#peekByte(3) << 16) | (this.#peekByte(4) << 8) | this.#peekByte(5)))
     const lo = ((this.#peekByte(6) * 0x1000000) + ((this.#peekByte(7) << 16) | (this.#peekByte(8) << 8) | this.#peekByte(9)))
     const len64 = hi * 0x100000000 + lo
-    if (len64 > MAX_FRAME_BYTES) return 10
+    if (len64 > WS_MAX_MESSAGE_BYTES) return 10
     return 14 + len64
   }
 
@@ -266,7 +322,7 @@ export class WebSocketCarrier implements BridgeTransport {
       const needed = this.#expectedFrameBytes()
       if (this.#queuedBytes < needed) return
       const merged = this.#chunks.length === 1 ? this.#chunks[0]! : Buffer.concat(this.#chunks, this.#queuedBytes)
-      const outcome = parseClientFrame(merged, MAX_FRAME_BYTES)
+      const outcome = parseClientFrame(merged, WS_MAX_MESSAGE_BYTES)
       if (outcome.status === 'incomplete') {
         this.#chunks = [merged]
         return
@@ -305,15 +361,46 @@ export class WebSocketCarrier implements BridgeTransport {
   send(text: string): void {
     if (this.#closed) return
     const payload = outboundPayloadOf(text, this.#deflate)
-    this.#socket.write(payload.binary ? encodeBinaryFrame(payload.deflated) : encodeTextFrame(payload.text))
+    const frame = payload.binary ? encodeBinaryFrame(payload.deflated) : encodeTextFrame(payload.text)
+    try {
+      this.#sendQueue.enqueue(frame, isPriorityOutboundText(text))
+    } catch (error) {
+      if (!(error instanceof OutboundBackpressureError)) throw error
+      this.close(CLOSE_TRY_AGAIN_LATER, 'outbound send queue overloaded')
+    }
   }
 
+
+  sendBinary(data: Uint8Array): void {
+    if (this.#closed) return
+    const raw = Buffer.isBuffer(data) ? data : Buffer.from(data)
+    const priority = isWsecHandshakeBinary(raw)
+    try {
+      this.#sendQueue.enqueue(encodeBinaryFrame(raw), priority)
+    } catch (error) {
+      if (!(error instanceof OutboundBackpressureError)) throw error
+      this.close(CLOSE_TRY_AGAIN_LATER, 'secure send queue overloaded')
+    }
+  }
+
+  get outboundQueueFrames(): number {
+    return this.#sendQueue.queuedFrames
+  }
+
+  get outboundQueueBytes(): number {
+    return this.#sendQueue.queuedBytes
+  }
+
+  get droppedUncommitted(): number {
+    return this.#droppedUncommitted
+  }
 
   close(code: number, reason: string): void {
     if (this.#closed) return
     this.#closed = true
-    this.#socket.write(encodeCloseFrame(code, reason))
-    this.#socket.end()
+    this.#sendQueue.dispose()
+    try { this.#socket.write(encodeCloseFrame(code, reason)) } catch { /* socket already broken */ }
+    try { this.#socket.end() } catch { /* socket already ended */ }
     this.#notifyClose()
   }
 
@@ -342,8 +429,8 @@ export class WebSocketCarrier implements BridgeTransport {
           return false
         }
         this.#fragmentBytes += payload.length
-        if (this.#fragmentBytes > MAX_FRAME_BYTES) {
-          this.close(CLOSE_TOO_LARGE, `a message may not exceed ${MAX_FRAME_BYTES} bytes`)
+        if (this.#fragmentBytes > WS_MAX_MESSAGE_BYTES) {
+          this.close(CLOSE_TOO_LARGE, `a message may not exceed ${WS_MAX_MESSAGE_BYTES} bytes`)
           return false
         }
         this.#fragments.push(payload)
@@ -370,6 +457,14 @@ export class WebSocketCarrier implements BridgeTransport {
   }
 
   #deliver(opcode: number, payload: Buffer): boolean {
+    if (opcode === OPCODE_BINARY) {
+      if (this.#onBinary === undefined) {
+        this.close(CLOSE_UNSUPPORTED_DATA, 'this endpoint carries text frames only')
+        return false
+      }
+      this.#onBinary(payload)
+      return true
+    }
     if (opcode !== OPCODE_TEXT) {
       this.close(CLOSE_UNSUPPORTED_DATA, 'this endpoint carries text frames only')
       return false
@@ -397,6 +492,7 @@ export class WebSocketCarrier implements BridgeTransport {
   #shut(): void {
     if (this.#closed) return
     this.#closed = true
+    this.#sendQueue.dispose()
     this.#notifyClose()
   }
 

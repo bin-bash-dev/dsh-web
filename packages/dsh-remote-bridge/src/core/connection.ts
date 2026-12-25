@@ -122,7 +122,19 @@ import type { SessionPermissions } from './session-permissions.ts'
 import { USAGE_METHODS, type UsageService } from './usage.ts'
 import type { BridgeGateway, GatewayPeer } from './wire.ts'
 import { CODE_HOST_SESSION_NOT_FOUND, CODE_SUBAGENT_ADDRESS_REQUIRED, sessionAddress, subagentAddress, wireArgs, type SessionAddress } from './wire.ts'
-import { CLOSE_LIVENESS_TIMEOUT } from './ws-frames.ts'
+import { CLOSE_LIVENESS_TIMEOUT, CLOSE_UNSUPPORTED_DATA } from './ws-frames.ts'
+import {
+  HostSecureHandshake,
+  SECURE_CLOSE_POLICY_VIOLATION,
+  SECURE_HANDSHAKE_MAX_BYTES,
+  SECURE_SESSION_CAPABILITY,
+  SECURE_SESSION_VERSION,
+  SecureRecordCodec,
+  WSEC_MAGIC,
+  WSEC_MSG_CLIENT_FINISH,
+  WSEC_MSG_CLIENT_HELLO,
+  inspectActiveInbound,
+} from './secure-session.ts'
 
 export const IDLE_PING_MS = 20_000
 export const LIVENESS_TIMEOUT_MS = 10_000
@@ -142,7 +154,37 @@ export interface BridgeTransport {
   send(text: string): void
   close(code: number, reason: string): void
   frameDeflate?(declared: boolean): void
+  sendBinary?(data: Uint8Array): void
 }
+
+export const CAP_TRANSPORT_RENDEZVOUS = 'transport.rendezvous.v1'
+export const METHOD_TRANSPORT_RENDEZVOUS = 'transport.rendezvous.v1'
+export const SECURE_SESSION_HANDSHAKE_TIMEOUT_MS = 5_000
+export const CODE_SECURE_PARAMS_INVALID = 'invalid-params'
+export const CODE_RENDEZVOUS_UNAVAILABLE = 'transport-unavailable'
+
+export interface SecureSessionHostSigner {
+  readonly hostPublicKey: string
+  readonly hostIdentity: string
+  readonly sign: (message: Uint8Array) => Uint8Array | string
+}
+
+export interface SecureRendezvousCredential {
+  readonly readToken: string
+  readonly readTokenExpiresAt: number
+}
+
+export interface SecureRendezvousProvider {
+  credential(rotate?: boolean): Promise<SecureRendezvousCredential | undefined>
+}
+
+export interface HostSecureSessionOptions {
+  readonly signer: () => SecureSessionHostSigner | undefined
+  readonly rendezvous?: () => SecureRendezvousProvider | undefined
+  readonly handshakeTimeoutMs?: number
+}
+
+export type SecureConnectionState = 'idle' | 'negotiating' | 'active'
 
 export interface RelayTierFace {
   origin(): string | undefined
@@ -174,12 +216,15 @@ export interface BridgeConnectionOptions {
   readonly turnEndQuiet?: TurnEndQuietGate
   readonly relay?: RelayTierFace
   readonly hostTransport?: HostTransportFace
+  readonly secureSession?: HostSecureSessionOptions
   readonly onPushRegistered?: () => void
   readonly onDeviceEnrolled?: () => void
 }
 
 export interface ConnectionAuth {
   readonly deviceId: string
+  readonly devicePubKey?: string
+  readonly securePinned?: boolean
 }
 
 export function isTurnStartDelta(delta: { readonly kind: string; readonly actor?: { readonly kind?: string } }): boolean {
@@ -625,6 +670,14 @@ export class BridgeConnection {
   readonly #deltas = new RemoteBridgeDeltas()
   #lineageRead = false
   #deviceId: string | undefined
+  readonly #authDevicePubKey: string | undefined
+  readonly #authSecurePinned: boolean
+  #secureState: SecureConnectionState = 'idle'
+  #secureHandshake: HostSecureHandshake | undefined
+  #secureCodec: SecureRecordCodec | undefined
+  #secureTimer: NodeJS.Timeout | undefined
+  #secureDevicePubKey: string | undefined
+  #securePinBlocked = false
   #nonce: { readonly value: string; readonly expiresAt: number } | undefined
   #heartbeat: NodeJS.Timeout | undefined
 
@@ -636,6 +689,8 @@ export class BridgeConnection {
     this.#options = options
     this.#transport = transport
     this.#deviceId = auth?.deviceId
+    this.#authDevicePubKey = auth?.devicePubKey
+    this.#authSecurePinned = auth?.securePinned === true
     this.#lastSendAt = options.now()
   }
 
@@ -652,6 +707,14 @@ export class BridgeConnection {
 
   get disposed(): boolean {
     return this.#disposed
+  }
+
+  get secureState(): SecureConnectionState {
+    return this.#secureState
+  }
+
+  get secureActive(): boolean {
+    return this.#secureState === 'active'
   }
 
 
@@ -675,6 +738,7 @@ export class BridgeConnection {
     if (this.#heartbeat !== undefined) return
     const period = this.#options.heartbeatMs ?? IDLE_PING_MS
     this.#heartbeat = setInterval(() => {
+      if (this.#secureState === 'negotiating') return
       if (this.#options.now() - this.#lastSendAt < period) return
       this.#send({ t: 'ping', ts: this.#options.now() })
 
@@ -697,8 +761,40 @@ export class BridgeConnection {
 
   async handleText(text: string): Promise<void> {
     if (this.#disposed) return
+    if (this.#secureState !== 'idle') {
+      this.#failSecure('plaintext text frames are not allowed during or after secure.session.v1 negotiation')
+      return
+    }
+    await this.#processText(text, false)
+  }
 
+  handleBinary(data: Uint8Array): void {
+    if (this.#disposed) return
+    if (this.#secureState === 'negotiating') {
+      this.#handleNegotiatingBinary(data)
+      return
+    }
+    if (this.#secureState !== 'active' || this.#secureCodec === undefined) {
+      this.#transport.close(CLOSE_UNSUPPORTED_DATA, 'this endpoint carries text frames only')
+      return
+    }
+    const inspection = inspectActiveInbound(data, true)
+    if (!inspection.allowed) {
+      this.#failSecure('non-encrypted frame received after secure.session.v1 activation')
+      return
+    }
+    let inner: string
+    try {
+      inner = this.#secureCodec.openText(data)
+    } catch {
+      this.#failSecure('secure.session.v1 record verification failed')
+      return
+    }
+    void this.#processText(inner, true)
+  }
 
+  async #processText(text: string, viaSecureRecord: boolean): Promise<void> {
+    if (this.#disposed) return
     this.#clearLivenessDeadline()
     const outcome = decodeClientFrame(text)
     if (!outcome.ok) {
@@ -711,14 +807,145 @@ export class BridgeConnection {
       return
     }
     if (frame.t === 'pong') return
+    if (frame.m === METHOD_HELLO && this.#secureState !== 'idle') {
+      this.#failSecure('secure.session.v1 does not allow repeated hello negotiation')
+      return
+    }
+    if (frame.m === METHOD_TRANSPORT_RENDEZVOUS && (!viaSecureRecord || this.#secureState !== 'active')) {
+      this.#failSecure('transport.rendezvous.v1 requires an active secure session')
+      return
+    }
+    if (frame.m !== METHOD_HELLO && this.#secureState !== 'active' && this.paired && this.#isSecurePinned()) {
+      this.#failSecure('this device requires secure.session.v1')
+      return
+    }
     try {
-      const answer = await this.#dispatch(frame)
+      const answer = frame.m === METHOD_HELLO ? this.#hello(frame.p) : await this.#dispatch(frame)
+      if (this.#disposed) return
+      if (frame.m === METHOD_HELLO && (this.#secureState === 'negotiating' || this.#securePinBlocked)) {
+        this.#sendControlPlaintext(answer.ok ? responseFrame(frame.id, answer.r) : errorFrame(frame.id, answer.code, answer.msg))
+        if (this.#securePinBlocked) {
+          this.#failSecure('this device requires secure.session.v1')
+          return
+        }
+        this.#startSecureHandshake()
+        return
+      }
       if (answer.ok) this.#send(responseFrame(frame.id, answer.r))
       else this.#send(errorFrame(frame.id, answer.code, answer.msg))
     } catch (error) {
+      if (viaSecureRecord || frame.m === METHOD_TRANSPORT_RENDEZVOUS) {
+        this.#failSecure('secure.session.v1 request handling failed')
+        return
+      }
       this.#options.log(`${frame.m} failed unexpectedly: ${failureText(error)}`)
       this.#send(errorFrame(frame.id, CODE_INTERNAL, failureText(error)))
     }
+  }
+
+  #sendControlPlaintext(frame: ServerFrame): void {
+    if (this.#disposed) return
+    try {
+      this.#transport.send(encodeFrame(frame))
+      this.#lastSendAt = this.#options.now()
+    } catch (error) {
+      this.#options.log(`could not write a control frame: ${failureText(error)}`)
+    }
+  }
+
+  #secureMaterialForDevice(): { readonly devicePubKey: string; readonly signer: SecureSessionHostSigner } | undefined {
+    if (!this.paired || this.#deviceId === undefined) return undefined
+    const signer = this.#options.secureSession?.signer()
+    if (signer === undefined) return undefined
+    const record = this.#options.roster.devices().find(row => row.deviceId === this.#deviceId)
+    const devicePubKey = record?.pubKey ?? this.#authDevicePubKey
+    if (typeof devicePubKey !== 'string' || devicePubKey === '') return undefined
+    return { devicePubKey, signer }
+  }
+
+  #isSecurePinned(): boolean {
+    if (this.#deviceId === undefined) return false
+    const record = this.#options.roster.devices().find(row => row.deviceId === this.#deviceId)
+    return record?.securePinned === true || this.#authSecurePinned
+  }
+
+  #startSecureHandshake(): void {
+    if (this.#disposed || this.#secureState !== 'negotiating' || this.#deviceId === undefined) return
+    const material = this.#secureMaterialForDevice()
+    const devicePubKey = material?.devicePubKey ?? this.#secureDevicePubKey
+    if (material === undefined || devicePubKey === undefined || this.#transport.sendBinary === undefined) {
+      this.#failSecure('secure.session.v1 is not available on this connection')
+      return
+    }
+    try {
+      this.#secureHandshake = new HostSecureHandshake({
+        deviceId: this.#deviceId,
+        devicePubKey,
+        hostSigner: material.signer,
+      })
+    } catch {
+      this.#failSecure('secure.session.v1 handshake setup failed')
+      return
+    }
+    const timeoutMs = this.#options.secureSession?.handshakeTimeoutMs ?? SECURE_SESSION_HANDSHAKE_TIMEOUT_MS
+    this.#secureTimer = setTimeout(() => {
+      this.#secureTimer = undefined
+      this.#failSecure('secure.session.v1 handshake timed out')
+    }, timeoutMs)
+    this.#secureTimer.unref?.()
+  }
+
+  #handleNegotiatingBinary(data: Uint8Array): void {
+    const handshake = this.#secureHandshake
+    if (handshake === undefined || data.byteLength > SECURE_HANDSHAKE_MAX_BYTES || data.byteLength < 6) {
+      this.#failSecure('invalid WSEC handshake frame')
+      return
+    }
+    const buf = Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+    if (!buf.subarray(0, 4).equals(WSEC_MAGIC) || buf[4] !== SECURE_SESSION_VERSION) {
+      this.#failSecure('invalid WSEC handshake header')
+      return
+    }
+    try {
+      if (buf[5] === WSEC_MSG_CLIENT_HELLO) {
+        const flight2 = handshake.receiveFlight1(buf)
+        if (this.#transport.sendBinary === undefined || this.#disposed) {
+          this.#failSecure('secure.session.v1 binary transport is unavailable')
+          return
+        }
+        this.#transport.sendBinary(flight2)
+        return
+      }
+      if (buf[5] === WSEC_MSG_CLIENT_FINISH) {
+        const codec = handshake.receiveFlight3(buf)
+        this.#secureCodec = codec
+        this.#secureState = 'active'
+        this.#secureHandshake = undefined
+        this.#secureDevicePubKey = undefined
+        if (this.#secureTimer !== undefined) {
+          clearTimeout(this.#secureTimer)
+          this.#secureTimer = undefined
+        }
+        try {
+          this.#options.onDeclare?.(this)
+        } catch {
+          this.#failSecure('secure.session.v1 initial replay failed')
+          return
+        }
+        if (this.#deviceId !== undefined) {
+          void this.#options.roster.markSecurePinned(this.#deviceId).catch(() => undefined)
+        }
+        return
+      }
+      this.#failSecure('unexpected WSEC message type during handshake')
+    } catch {
+      this.#failSecure('secure.session.v1 handshake failed')
+    }
+  }
+
+  #failSecure(reason: string): void {
+    if (this.#disposed) return
+    this.dispose({ code: SECURE_CLOSE_POLICY_VIOLATION, reason })
   }
 
 
@@ -738,6 +965,15 @@ export class BridgeConnection {
   dispose(close?: { readonly code: number; readonly reason: string }): void {
     if (this.#disposed) return
     this.#disposed = true
+    if (this.#secureTimer !== undefined) {
+      clearTimeout(this.#secureTimer)
+      this.#secureTimer = undefined
+    }
+    this.#secureHandshake?.abort()
+    this.#secureHandshake = undefined
+    this.#secureCodec?.close()
+    this.#secureCodec = undefined
+    this.#secureState = 'idle'
     this.#clearLivenessDeadline()
     if (this.#heartbeat !== undefined) {
       clearInterval(this.#heartbeat)
@@ -781,6 +1017,7 @@ export class BridgeConnection {
   }
 
   async #dispatch(frame: ReqFrame): Promise<DispatchOutcome> {
+    if (frame.m === METHOD_TRANSPORT_RENDEZVOUS) return await this.#transportRendezvous(frame.p)
     const builtIn = KNOWN_METHODS.has(frame.m)
 
 
@@ -991,7 +1228,54 @@ export class BridgeConnection {
     for (const capability of this.#options.extensions?.capabilities() ?? []) {
       if (!capabilities.includes(capability)) capabilities.push(capability)
     }
+    if (this.#secureMaterialForDevice() !== undefined) {
+      capabilities.push(SECURE_SESSION_CAPABILITY)
+      if (this.#options.secureSession?.rendezvous?.() !== undefined) capabilities.push(CAP_TRANSPORT_RENDEZVOUS)
+    }
     return capabilities
+  }
+
+  async #transportRendezvous(payload: Readonly<Record<string, unknown>>): Promise<DispatchOutcome> {
+    if (this.#secureState !== 'active' || this.#secureCodec === undefined || !this.paired) {
+      this.#failSecure('transport.rendezvous.v1 requires an active secure session')
+      return refusal(CODE_RENDEZVOUS_UNAVAILABLE, 'secure session is not active')
+    }
+    if (!this.declares(CAP_TRANSPORT_RENDEZVOUS)) {
+      return refusal(CODE_UNKNOWN_METHOD, `unknown method ${METHOD_TRANSPORT_RENDEZVOUS}`)
+    }
+    const provider = this.#options.secureSession?.rendezvous?.()
+    const signer = this.#options.secureSession?.signer()
+    if (provider === undefined || signer === undefined) {
+      return refusal(CODE_RENDEZVOUS_UNAVAILABLE, 'rendezvous credential service is unavailable')
+    }
+    if (payload.version !== 1 || payload.hostIdentity !== signer.hostIdentity) {
+      return refusal(CODE_SECURE_PARAMS_INVALID, 'version must be 1 and hostIdentity must match this host')
+    }
+    if (payload.rotate !== undefined && typeof payload.rotate !== 'boolean') {
+      return refusal(CODE_SECURE_PARAMS_INVALID, 'rotate must be a boolean')
+    }
+    let credential: SecureRendezvousCredential | undefined
+    try {
+      credential = await provider.credential(payload.rotate === true)
+    } catch {
+      return refusal(CODE_RENDEZVOUS_UNAVAILABLE, 'rendezvous credential is temporarily unavailable')
+    }
+    if (this.#disposed || this.#secureState !== 'active') {
+      return refusal(CODE_RENDEZVOUS_UNAVAILABLE, 'secure session is no longer active')
+    }
+    if (credential === undefined || credential.readToken === ''
+      || !Number.isSafeInteger(credential.readTokenExpiresAt) || credential.readTokenExpiresAt <= this.#options.now()) {
+      return refusal(CODE_RENDEZVOUS_UNAVAILABLE, 'rendezvous credential is temporarily unavailable')
+    }
+    return {
+      ok: true,
+      r: {
+        version: 1,
+        hostIdentity: signer.hostIdentity,
+        readToken: credential.readToken,
+        readTokenExpiresAt: credential.readTokenExpiresAt,
+      },
+    }
   }
 
   #hello(payload: Readonly<Record<string, unknown>>): DispatchOutcome {
@@ -999,11 +1283,17 @@ export class BridgeConnection {
     if (proto !== PROTO) return refusal(CODE_PROTO_UNSUPPORTED, `this bridge speaks protocol ${PROTO}`)
     this.#capabilities = capabilitiesOf(payload.cap)
 
+    const material = this.#secureMaterialForDevice()
+    const wantsSecure = material !== undefined && this.#capabilities.has(SECURE_SESSION_CAPABILITY)
+    if (material !== undefined && (wantsSecure || this.#isSecurePinned())) this.#securePinBlocked = !wantsSecure
+    this.#transport.frameDeflate?.(wantsSecure || this.#securePinBlocked ? false : this.#capabilities.has(CAP_FRAME_DEFLATE))
+    if (wantsSecure && material !== undefined) {
+      this.#secureDevicePubKey = material.devicePubKey
+      this.#secureState = 'negotiating'
+    }
 
-    this.#transport.frameDeflate?.(this.#capabilities.has(CAP_FRAME_DEFLATE))
 
-
-    this.#options.onDeclare?.(this)
+    if (this.#secureState === 'idle' && !this.#securePinBlocked) this.#options.onDeclare?.(this)
 
 
     const relayOrigin = this.#options.relay?.origin()
@@ -3020,6 +3310,29 @@ export class BridgeConnection {
 
 
   #write(text: string): boolean {
+    if (this.#disposed || this.#secureState === 'negotiating') return false
+    if (this.#secureState === 'active') {
+      const codec = this.#secureCodec
+      if (codec === undefined || this.#transport.sendBinary === undefined) {
+        this.#failSecure('secure.session.v1 binary transport is unavailable')
+        return false
+      }
+      let record: Buffer
+      try {
+        record = codec.sealJSONText(text)
+      } catch {
+        this.#failSecure('secure.session.v1 record sealing failed')
+        return false
+      }
+      try {
+        this.#transport.sendBinary(record)
+      } catch {
+        this.#failSecure('secure.session.v1 record write failed')
+        return false
+      }
+      this.#lastSendAt = this.#options.now()
+      return true
+    }
     try {
       this.#transport.send(text)
     } catch (error) {

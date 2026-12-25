@@ -97,6 +97,10 @@ import { TunnelManager, type TunnelPhase } from './host/tunnel.ts'
 import { tunnelPlanOf, type TunnelPlan } from './host/tunnel-plan.ts'
 import { createBridgeUpgradeHandler } from './host/websocket.ts'
 import { HostTransportGateway } from './host/host-transport.ts'
+import { goObservedUrlFromControlUrl } from './host/nat-connectivity.ts'
+import { deriveStunServersFromBase, parseStunServerTarget } from './host/udp-diagnostics.ts'
+import type { StunServerTarget } from './host/stun.ts'
+import { loadOrCreateTransportSigner, type TransportSigner } from './host/transport-identity.ts'
 import { RendezvousPublisher, rendezvousBaseFromControlUrl } from './host/rendezvous.ts'
 import type { HostTransportFace } from './core/transport.ts'
 
@@ -112,6 +116,7 @@ export const HOST_TRANSPORT_KEY_PATH = 'remote-bridge/host-transport-key.json'
 export const RENDEZVOUS_LEASE_PATH = 'remote-bridge/rendezvous-lease.json'
 export const TRANSPORT_DIRECT_ENV = 'DSH_REMOTE_BRIDGE_TRANSPORT_DIRECT'
 export const RENDEZVOUS_URL_ENV = 'DSH_REMOTE_BRIDGE_RENDEZVOUS_URL'
+export const LEASE_CONTROL_URL_ENV = 'DSH_REMOTE_BRIDGE_LEASE_CONTROL_URL'
 
 export const TURN_END_QUIET_MAX_ENV = 'DSH_REMOTE_BRIDGE_TURN_END_QUIET_MAX_MS'
 
@@ -362,6 +367,11 @@ export interface Config {
   transportTlsCertPath?: string
   rendezvous?: boolean
   rendezvousUrl?: string
+  leaseControlUrl?: string
+  transportMdns?: boolean
+  transportNat?: boolean
+  transportUdpDiagnostics?: boolean
+  transportStunServers?: string[]
 }
 
 export interface ResolvedBridgeConfig {
@@ -387,6 +397,11 @@ export interface ResolvedBridgeConfig {
   transportTlsCertPath: string | undefined
   rendezvous: boolean
   rendezvousUrl: string | undefined
+  leaseControlUrl: string | undefined
+  transportMdns: boolean
+  transportNat: boolean
+  transportUdpDiagnostics: boolean
+  transportStunServers: string[]
 }
 
 function configFieldsOf(raw: unknown): Record<string, unknown> {
@@ -443,6 +458,13 @@ export function resolveBridgeConfig(raw: unknown, env: NodeJS.ProcessEnv = proce
     transportTlsCertPath: optionalTextField(fields, 'transportTlsCertPath'),
     rendezvous: booleanField(fields, 'rendezvous', true),
     rendezvousUrl: optionalTextField(fields, 'rendezvousUrl') ?? optionalTextField(env, RENDEZVOUS_URL_ENV),
+    leaseControlUrl: optionalTextField(fields, 'leaseControlUrl') ?? optionalTextField(env, LEASE_CONTROL_URL_ENV),
+    transportMdns: booleanField(fields, 'transportMdns', false),
+    transportNat: booleanField(fields, 'transportNat', false),
+    transportUdpDiagnostics: booleanField(fields, 'transportUdpDiagnostics', false),
+    transportStunServers: Array.isArray(fields.transportStunServers)
+      ? fields.transportStunServers.filter((item): item is string => typeof item === 'string' && item.trim() !== '').map(item => item.trim())
+      : [],
   }
 }
 
@@ -1211,6 +1233,21 @@ function applyImpl(ctx: Context, config?: unknown): void {
   }
 
   const liveHostTransport: { gateway?: HostTransportGateway } = {}
+  const liveRendezvous: { publisher?: RendezvousPublisher } = {}
+  let cachedTransportSigner: TransportSigner | undefined
+  let transportSignerLoaded = false
+  const hostTransportSigner = (): TransportSigner | undefined => {
+    if (!transportSignerLoaded) {
+      transportSignerLoaded = true
+      try {
+        cachedTransportSigner = loadOrCreateTransportSigner(join(dshHome(), HOST_TRANSPORT_KEY_PATH))
+      } catch (error) {
+        log('host transport identity key could not be loaded for secure sessions: ' + (error instanceof Error ? error.name : 'error'))
+      }
+    }
+    return cachedTransportSigner
+  }
+  hostTransportSigner()
   const hostTransportFace: HostTransportFace | undefined = settings.transportDirect
     ? {
       available: () => liveHostTransport.gateway?.available() === true,
@@ -1239,6 +1276,10 @@ function applyImpl(ctx: Context, config?: unknown): void {
     onPushRegistered: () => { watchers.sync() },
     ...(relayFace === undefined ? {} : { relay: relayFace }),
     ...(hostTransportFace === undefined ? {} : { hostTransport: hostTransportFace }),
+    secureSession: {
+      signer: hostTransportSigner,
+      rendezvous: () => liveRendezvous.publisher,
+    },
     onDeviceEnrolled: () => { wakeRelay() },
     now: () => Date.now(),
     clientTimeZone: localTimeZone,
@@ -1338,6 +1379,24 @@ function applyImpl(ctx: Context, config?: unknown): void {
       port: settings.transportPort,
       ...(tls === undefined ? {} : { tls }),
       publicOrigins: settings.transportPublicOrigins,
+      mdns: settings.transportMdns,
+      nat: {
+        enabled: settings.transportNat,
+        ...(() => {
+          const observedUrl = goObservedUrlFromControlUrl(settings.relaySecondaryControlUrl ?? settings.relayControlUrl)
+          return observedUrl === undefined ? {} : { observedUrl }
+        })(),
+      },
+      udpDiagnostics: {
+        enabled: settings.transportUdpDiagnostics,
+        stunServers: ((): StunServerTarget[] => {
+          const explicit = settings.transportStunServers
+            .map(item => parseStunServerTarget(item))
+            .filter((item): item is StunServerTarget => item !== undefined)
+          if (explicit.length > 0) return explicit
+          return deriveStunServersFromBase(settings.rendezvousUrl ?? settings.relaySecondaryControlUrl)
+        })(),
+      },
     })
     let publisher: RendezvousPublisher | undefined
     if (settings.rendezvous) {
@@ -1346,6 +1405,7 @@ function applyImpl(ctx: Context, config?: unknown): void {
         try {
           publisher = new RendezvousPublisher({
             baseUrl,
+            leaseControlUrl: settings.leaseControlUrl,
             leaseFile: join(dshHome(), RENDEZVOUS_LEASE_PATH),
             port: () => gateway.port,
             bundle: (forceFresh?: boolean) => gateway.bundle(forceFresh),
@@ -1358,6 +1418,7 @@ function applyImpl(ctx: Context, config?: unknown): void {
         }
       }
     }
+    liveRendezvous.publisher = publisher
     let disposed = false
     liveHostTransport.gateway = gateway
     void gateway.start().then(() => {
@@ -1372,6 +1433,7 @@ function applyImpl(ctx: Context, config?: unknown): void {
     return () => {
       disposed = true
       liveHostTransport.gateway = undefined
+      liveRendezvous.publisher = undefined
       if (publisher !== undefined) void publisher.stop()
       gateway.stop()
     }
