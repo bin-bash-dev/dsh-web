@@ -7,18 +7,21 @@
 import { type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import {
+  Button,
   IconCheckOutlineRegular,
+  IconFolderOpenOutlineRegular,
   IconPinFillRegular,
   IconPinOutlineRegular,
   IconPlusOutlineRegular,
   IconRefreshOutlineRegular,
   IconSettingsOutlineRegular,
   Menu,
+  Tooltip,
   type MenuEntry,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import type { RemoteDeviceSnapshot } from '../../protocol.ts'
 import { tt } from '../panel/helpers.ts'
 import type { RemoteProjectsController } from './controller.ts'
+import { deviceAttentionText, statusDotClass } from './device-status.ts'
 import { usePopoverMenu } from './popover-shared.tsx'
 import css from './remote-projects.module.css'
 
@@ -55,15 +58,6 @@ function ChevronIcon({ open }: { open: boolean }): ReactNode {
       <path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
   )
-}
-
-function statusDotClass(device: RemoteDeviceSnapshot | undefined, syncing: boolean): string {
-  if (syncing || device?.status === 'syncing') return `${css.dot} ${css.dotSyncing}`
-  if (device === undefined) return `${css.dot} ${css.dotIdle}`
-  if (device.status === 'online') return `${css.dot} ${css.dotOnline}`
-  if (device.status === 'error') return `${css.dot} ${css.dotError}`
-  if (device.status === 'offline') return `${css.dot} ${css.dotOffline}`
-  return `${css.dot} ${css.dotIdle}`
 }
 
 export function computeSidebarMenuFrame(input: {
@@ -260,7 +254,7 @@ export function SidebarDeviceAction({ wide, children, controller }: SidebarDevic
       label: tt('projects.action.syncAll'),
       icon: <IconRefreshOutlineRegular className={anySyncing ? css.spinIcon : undefined} />,
     },
-    ...(snap.devices.length > 0
+    ...(!snap.workspaceHeaderAddActive && snap.devices.length > 0
       ? [{ id: 'add', label: tt('projects.action.addProject'), icon: <IconPlusOutlineRegular /> }]
       : []),
     { id: 'manage', label: tt('projects.action.manageDevices'), icon: <IconSettingsOutlineRegular /> },
@@ -360,13 +354,7 @@ export function SidebarDeviceAction({ wide, children, controller }: SidebarDevic
               const syncing = snap.syncingAliases.has(dev.alias)
               const active = snap.selectedDevice === dev.alias
               const pinLabel = dev.enabled ? tt('projects.device.unpin') : tt('projects.device.pin')
-              const statusText = syncing
-                ? tt('projects.status.syncing')
-                : dev.status === 'offline'
-                  ? tt('projects.status.offline')
-                  : dev.status === 'error'
-                    ? tt('projects.status.error')
-                    : ''
+              const statusText = deviceAttentionText(dev, syncing)
               const metaClass = !syncing && dev.status === 'error'
                 ? `${css.deviceRowMeta} ${css.deviceRowMetaError}`
                 : css.deviceRowMeta
@@ -406,6 +394,39 @@ export function SidebarDeviceAction({ wide, children, controller }: SidebarDevic
         </div>
       </Menu>
     </>
+  )
+}
+
+export interface WorkspaceHeaderAddActionProps {
+  busy?: boolean
+  controller: RemoteProjectsController
+}
+
+/**
+ * Occupant of `sidebar.workspaces.header.action` for the one semantically matching
+ * device operation: adding a remote folder/project that cannot be picked on this
+ * machine. Remote paths are never handed to owner `addWorkspace` (that API adopts
+ * local machine directories); the dialog stays in the body portal host. Device
+ * scope filtering, sync-all, and device management stay in `sidebar.session.action`.
+ */
+export function WorkspaceHeaderAddAction({ busy = false, controller }: WorkspaceHeaderAddActionProps): ReactNode {
+  const snap = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
+  useEffect(() => {
+    void controller.ensureLoaded()
+  }, [controller])
+  const label = tt('projects.action.addProject')
+  return (
+    <Tooltip label={label} side="bottom" delayMs={500} portal>
+      <Button
+        aria-label={label}
+        disabled={busy || snap.devices.length === 0}
+        onClick={() => { controller.openAddProjectDialog() }}
+        data-dsh-plugin="ssh"
+        data-ssh-workspace-header-add=""
+      >
+        <IconFolderOpenOutlineRegular size={16} />
+      </Button>
+    </Tooltip>
   )
 }
 

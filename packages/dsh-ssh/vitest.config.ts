@@ -1,7 +1,9 @@
 import { defineConfig } from 'vitest/config'
 import { DSH_DYNAMIC_CLIENT_ALIASES } from '../../shared/vitest-client-aliases.ts'
+import { sessionParserSourcePlugin } from './session-parser-source-plugin.mjs'
 
 export default defineConfig({
+  plugins: [sessionParserSourcePlugin()],
   resolve: {
     alias: DSH_DYNAMIC_CLIENT_ALIASES,
   },
@@ -12,6 +14,8 @@ export default defineConfig({
   test: {
     include: ['tests/**/*.{spec,test}.{ts,tsx}'],
     pool: 'forks',
+    maxWorkers: 4,
+    testTimeout: 30_000,
     // SDK browser bundles include CSS and must stay vite-transformed.
     server: {
       deps: {

@@ -79,6 +79,83 @@
   text-align: center;
 }
 
+.partnerBanner {
+  display: flex;
+  align-items: center;
+  gap: 10px 16px;
+  margin: 12px 0 16px;
+  padding: 10px 14px;
+  border: 1px solid rgb(255 255 255 / 14%);
+  border-radius: 12px;
+  background: linear-gradient(90deg, #0e2033d9, #0b1724b8);
+  color: #c9d6e8;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.partnerBrand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.partnerTag {
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding: 2px 8px;
+  border: 1px solid rgb(255 255 255 / 22%);
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.5;
+  letter-spacing: 0.5px;
+  color: #9fb0c7;
+}
+
+.partnerLogoLink {
+  display: flex;
+  flex-shrink: 0;
+  border-radius: 4px;
+}
+
+.partnerLogo {
+  display: block;
+  width: auto;
+  height: 26px;
+}
+
+.partnerCopy {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.partnerCopy a {
+  color: #6db3ff;
+  text-decoration: none;
+}
+
+.partnerCopy a:hover {
+  text-decoration: underline;
+}
+
+.partnerLogoLink:focus-visible,
+.partnerCopy a:focus-visible {
+  outline: 2px solid #6db3ff;
+  outline-offset: 2px;
+}
+
+@container (max-width: 480px) {
+  .partnerBanner {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+
+  .partnerLogo {
+    height: 22px;
+  }
+}
+
 
 .settingsGroup {
   display: flex;
@@ -249,6 +326,33 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
+}
+
+.chartProviderToggle {
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  margin: 0;
+  padding: 2px 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.chartProviderToggle:hover .chartFill {
+  background: color-mix(in srgb, currentColor 70%, transparent);
+}
+
+.chartProviderToggle:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, currentColor 45%, transparent);
 }
 
 .chartHead {
@@ -257,6 +361,29 @@
   justify-content: space-between;
   gap: 10px;
   font-size: 13px;
+}
+
+.chartHeadMeta {
+  display: inline-flex;
+  align-items: center;
+  align-self: center;
+  gap: 6px;
+  flex: none;
+}
+
+.chartChevron {
+  flex: none;
+  opacity: 0.55;
+  transform: rotate(-90deg);
+  transition: transform 120ms ease;
+}
+
+.chartChevron[data-open] {
+  transform: rotate(0deg);
+}
+
+.chartProviderToggle:hover .chartChevron {
+  opacity: 0.9;
 }
 
 .chartTokens {
@@ -279,7 +406,14 @@
   height: 100%;
   border-radius: 999px;
   background: color-mix(in srgb, currentColor 55%, transparent);
-  transition: width 300ms ease;
+  transition: width 300ms ease, background-color 120ms ease;
+}
+
+.chartModelList {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 2px;
 }
 
 .chartModel {
@@ -321,6 +455,11 @@
   font-size: 10px;
   opacity: 0.5;
   font-variant-numeric: tabular-nums;
+}
+
+.trendFooter {
+  display: flex;
+  justify-content: flex-start;
 }
 
 .muted {
@@ -427,6 +566,40 @@
 
 .footCardCollapsed {
   background: transparent;
+}
+
+.footUpdate {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 6px 0;
+  padding: 5px 26px 5px 8px;
+  border-radius: 7px;
+  background: color-mix(in srgb, currentColor 7%, transparent);
+  color: inherit;
+  font-size: 11px;
+  line-height: 16px;
+  text-decoration: none;
+}
+
+.footUpdate:hover {
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+
+.footUpdate:focus-visible {
+  outline: 2px solid color-mix(in srgb, currentColor 45%, transparent);
+  outline-offset: 1px;
+}
+
+.footUpdate svg {
+  flex: none;
+}
+
+.footUpdate span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .footMain {

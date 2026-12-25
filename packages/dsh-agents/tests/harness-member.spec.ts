@@ -218,10 +218,11 @@ describe('harness-backed member runs', () => {
     harness.resolve({ ok: true, text: 'late' })
     await Promise.resolve()
     await Promise.resolve()
-    const onDisk = JSON.parse(readFileSync(join(dir, 'ledger.json'), 'utf8')) as { teams: Array<{ name: string }>; runs: Array<{ status: string }> }
+    const onDisk = JSON.parse(readFileSync(join(dir, 'ledger.json'), 'utf8')) as { teams: Array<{ name: string }>; runs: Array<{ sessionId?: string }> }
     // The reloaded owner's save survives, and the stale run stays reconciled rather than becoming settled from the old instance.
     expect(onDisk.teams.map(entry => entry.name)).toContain('After reload')
-    expect(onDisk.runs[0]?.status).toBe('failed')
+    expect(onDisk.runs.every(entry => typeof entry.sessionId === 'string')).toBe(true)
+    expect(second.state.runs[0]?.status).toBe('failed')
   })
 
   it('operator runs a harness member through a persistent session and settles the ledger when the turn completes', async () => {
@@ -441,7 +442,8 @@ describe('team roster for a Team-enabled root', () => {
     const roster = instance.teamContext(run.sessionId, true)
     expect(roster).toContain('Squad goal: Review the change')
     expect(roster).toContain('Members (1):')
-    expect(roster).toContain('Prefer agents_delegate when that tool is visible')
+    expect(roster).toContain('Start every member with agents_delegate whenever that tool is visible')
+    expect(roster).toContain('Do not start a squad member with subagent or a per-harness tool directly')
     expect(roster).not.toContain('Agent Teams is enabled in this session')
   })
 })

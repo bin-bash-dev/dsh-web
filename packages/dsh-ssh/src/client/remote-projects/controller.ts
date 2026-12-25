@@ -27,14 +27,26 @@ import type {
   RemoteSessionTodo,
   RemoteSessionTransportMeta,
   RemoteSessionTurn,
+  RemoteWorkingDirectoryHost,
+  RemoteHarnessCatalog,
+  RemoteHarnessLaunchParams,
+  RemoteHarnessOptionSet,
+  RemoteHarnessOptionsParams,
+  RemoteHarnessPermissionMode,
+  RemoteHarnessSource,
 } from '../../protocol.ts'
 import type { RemoteProjectsStreamConnection } from '../api.ts'
 import { tt } from '../panel/helpers.ts'
 import { REMOTE_PROMPT_IMAGE_MAX_COUNT, REMOTE_PROMPT_IMAGE_MAX_TOTAL_BYTES } from '../../protocol.ts'
+import { localWorkingDirectoryOf } from '../../remote-projects/working-directory.ts'
 
 export const SSH_REMOTE_SESSION_PANEL_ID = 'ssh-remote-session' as const
 const SELECTED_DEVICE_STORAGE_KEY = 'dsh-ssh:selected-device'
 const HERO_DEVICE_STORAGE_KEY = 'dsh-ssh:hero-device'
+const HARNESS_SESSION_DEVICES_KEY = 'dsh-ssh:harness-session-devices'
+const HARNESS_SESSION_DEVICES_LIMIT = 100
+const HARNESS_CATALOG_CACHE_MS = 30_000
+const HARNESS_OPTIONS_CACHE_MS = 30_000
 const HEARTBEAT_INTERVAL_MS = 25_000
 const RECONNECT_BASE_MS = 1_000
 const RECONNECT_MAX_MS = 15_000
@@ -57,12 +69,14 @@ function increasedForkTitle(title: string, taken: ReadonlySet<string>): string {
 export type DeviceFilter = 'all' | 'local' | string
 
 export interface RemoteProjectsApi {
-  listRemoteProjects(): Promise<{ devices: RemoteDeviceSnapshot[]; config: RemoteProjectsConfig; mirrors?: string[]; mirrorTargets?: MirrorTargetSummary[] }>
+  listRemoteProjects(): Promise<{ devices: RemoteDeviceSnapshot[]; config: RemoteProjectsConfig; mirrors?: string[]; mirrorTargets?: MirrorTargetSummary[]; mirrorParents?: Record<string, string>; mirrorModes?: Record<string, string> }>
   syncRemoteProjects(options?: { alias?: string; aliases?: string[]; force?: boolean }): Promise<{
     devices: RemoteDeviceSnapshot[]
     device?: RemoteDeviceSnapshot
     mirrors?: string[]
     mirrorTargets?: MirrorTargetSummary[]
+    mirrorParents?: Record<string, string>
+    mirrorModes?: Record<string, string>
   }>
   patchRemoteDeviceConfig(patch: RemoteDeviceConfigPatch): Promise<{
     device: RemoteDeviceConfig
@@ -102,6 +116,8 @@ export interface RemoteProjectsApi {
     name?: string
     dataBase64: string
   }): Promise<RemotePromptImageUploadReceipt>
+  discardRemotePromptImage?(params: { id: string }): Promise<void>
+  readRemoteSessionAttachment?(params: { alias: string; attachmentId: string }): Promise<string>
   sessionMeta?(paths: string[], alias?: string): Promise<{ device: string; branches: Record<string, string | null> }>
   readRemoteProjectFile?(params: { alias: string; cwd: string; path: string }): Promise<RemoteProjectFileContent>
   writeRemoteProjectFile?(params: { alias: string; cwd: string; path: string; content: string }): Promise<{ path: string; size: number }>
@@ -112,6 +128,8 @@ export interface RemoteProjectsApi {
     mirrorSessionIds: string[]
     title?: string
     mirrorTargets?: MirrorTargetSummary[]
+    mirrorParents?: Record<string, string>
+    mirrorModes?: Record<string, string>
   }>
   createMirrorSession?(params: {
     alias: string
@@ -121,7 +139,7 @@ export interface RemoteProjectsApi {
     model?: string
     reasoningEffort?: string
     permissionMode?: string
-  }): Promise<{ sessionId: string; mirrorSessionIds: string[]; mirrorTargets?: MirrorTargetSummary[] }>
+  }): Promise<{ sessionId: string; mirrorSessionIds: string[]; mirrorTargets?: MirrorTargetSummary[]; mirrorParents?: Record<string, string>; mirrorModes?: Record<string, string> }>
   mutateRemoteSession?(params: RemoteSessionActionRequest): Promise<RemoteSessionActionResponse>
   promptMirrorSession?(params: {
     localSessionId: string
@@ -131,6 +149,15 @@ export interface RemoteProjectsApi {
     prompt?: string
   }): Promise<{ accepted: true }>
   cancelMirrorSession?(params: { localSessionId: string }): Promise<{ accepted: true }>
+  selectMirrorModel?(params: {
+    localSessionId: string
+    provider: string
+    model: string
+    reasoningEffort?: string
+  }): Promise<{ selected: { provider: string; model: string; reasoningEffort?: string } }>
+  listRemoteHarnessCatalog?(): Promise<RemoteHarnessCatalog>
+  getRemoteHarnessOptions?(params: RemoteHarnessOptionsParams): Promise<RemoteHarnessOptionSet>
+  launchRemoteHarness?(params: RemoteHarnessLaunchParams): Promise<{ sessionId: string }>
   ls?(alias: string, path: string): Promise<RemoteDirectoryEntry[]>
   openRemoteProjectsStream(): RemoteProjectsStreamConnection
 }
@@ -203,6 +230,8 @@ export interface ActiveRemoteSession {
   sessionId: string | null
   title: string
   cwd: string
+  workingDirectory?: string | null
+  workingDirectoryHost?: RemoteWorkingDirectoryHost | null
   model?: string
   provider?: string
   reasoningEffort?: string
@@ -226,6 +255,7 @@ export interface ActiveRemoteSession {
   loading: boolean
   loadingMore: boolean
   error: string | null
+  errorSource: 'read' | 'send' | null
   watchState: 'idle' | 'connecting' | 'watching' | 'error'
   transport?: RemoteSessionTransportMeta
   streamingTurn: StreamingTurnState | null
@@ -262,6 +292,18 @@ export interface RemoteProjectsSnapshot {
   heroModel: RemoteModelSelection | null
   heroPermissionMode: 'workspace-write' | 'danger-full-access' | 'read-only'
   heroAgentPreset: string | null
+  heroHarness: HeroHarnessSelection | null
+  heroHarnessModel: string | null
+  heroHarnessEffort: string | null
+  heroHarnessPermissions: RemoteHarnessPermissionMode
+  heroHarnessSessionMode: string | null
+  heroHarnessCatalog: RemoteHarnessCatalog
+  heroHarnessCatalogLoading: boolean
+  heroHarnessOptions: RemoteHarnessOptionSet | null
+  heroHarnessOptionsLoading: boolean
+  heroHarnessOptionsError: string | null
+  heroHarnessError: string | null
+  heroHarnessLaunching: boolean
   heroBranch: string | null
   devices: RemoteDeviceSnapshot[]
   config: RemoteProjectsConfig
@@ -275,12 +317,69 @@ export interface RemoteProjectsSnapshot {
   archiveConfirmRequest: RemoteArchiveConfirmRequest | null
   addProjectDialogOpen: boolean
   addProjectDefaultAlias: string | null
+  workspaceHeaderAddActive: boolean
 }
 
 export interface RemoteProjectsNavigation {
   selectPanel(panelId: string | null): void
   openSshPanel(tab?: 'hosts' | 'projects' | 'terminal', alias?: string): void
   openNativeSession?(sessionId: string): void
+  ensureSessionListed?(sessionId: string): Promise<void>
+}
+
+export interface HeroHarnessSelection {
+  key: string
+  source: RemoteHarnessSource
+  label: string
+  adapter: string
+}
+
+export interface HeroHarnessDefaults {
+  model?: string
+  reasoningEffort?: string
+  permissions?: RemoteHarnessPermissionMode
+  sessionMode?: string
+}
+
+interface HarnessSessionDeviceTarget {
+  alias: string
+  projectPath: string
+}
+
+function emptyHarnessCatalog(): RemoteHarnessCatalog {
+  return { available: false, adapters: [], profiles: [] }
+}
+
+function readStoredHarnessDevices(): Map<string, HarnessSessionDeviceTarget> {
+  const out = new Map<string, HarnessSessionDeviceTarget>()
+  try {
+    const raw = globalThis.localStorage?.getItem(HARNESS_SESSION_DEVICES_KEY)
+    if (raw === null || raw === undefined || raw === '') return out
+    const parsed: unknown = JSON.parse(raw)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return out
+    for (const [id, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (id === '' || typeof value !== 'object' || value === null) continue
+      const row = value as { alias?: unknown; projectPath?: unknown }
+      if (typeof row.alias !== 'string' || row.alias === '' || typeof row.projectPath !== 'string' || row.projectPath === '') continue
+      if (out.size >= HARNESS_SESSION_DEVICES_LIMIT) break
+      out.set(id, { alias: row.alias, projectPath: row.projectPath })
+    }
+  } catch { /* Storage unavailable or malformed. */ }
+  return out
+}
+
+function writeStoredHarnessDevices(devices: Map<string, HarnessSessionDeviceTarget>): void {
+  try {
+    globalThis.localStorage?.setItem(HARNESS_SESSION_DEVICES_KEY, JSON.stringify(Object.fromEntries(devices)))
+  } catch { /* Ignore storage write errors. */ }
+}
+
+function harnessLaunchRequestId(): string {
+  try {
+    const uuid: string | undefined = globalThis.crypto?.randomUUID?.()
+    if (uuid !== undefined && uuid !== '') return uuid
+  } catch { /* fall through */ }
+  return 'harness-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10)
 }
 
 function readStoredDeviceFilter(): DeviceFilter {
@@ -362,6 +461,28 @@ export class RemoteProjectsController {
   private heroModel: RemoteModelSelection | null = null
   private heroPermissionMode: 'workspace-write' | 'danger-full-access' | 'read-only' = 'workspace-write'
   private heroAgentPreset: string | null = null
+  private heroHarness: HeroHarnessSelection | null = null
+  private heroHarnessModel: string | null = null
+  private heroHarnessEffort: string | null = null
+  private heroHarnessPermissions: RemoteHarnessPermissionMode = 'auto'
+  private heroHarnessSessionMode: string | null = null
+  private heroHarnessCatalog: RemoteHarnessCatalog = emptyHarnessCatalog()
+  private heroHarnessCatalogLoading = false
+  private heroHarnessCatalogInFlight: Promise<void> | null = null
+  private heroHarnessCatalogAt = Number.NEGATIVE_INFINITY
+  private heroHarnessOptions: RemoteHarnessOptionSet | null = null
+  private heroHarnessOptionsLoading = false
+  private heroHarnessOptionsError: string | null = null
+  private heroHarnessOptionsKey = ''
+  private heroHarnessOptionsAt = Number.NEGATIVE_INFINITY
+  private heroHarnessOptionsRequest = 0
+  private heroHarnessOptionsInFlightKey = ''
+  private heroHarnessOptionsInFlightGen = 0
+  private heroHarnessOptionsInFlight: Promise<void> | null = null
+  private heroHarnessError: string | null = null
+  private heroHarnessLaunchSeq = 0
+  private heroHarnessActiveLaunchSeq: number | null = null
+  private readonly harnessSessionDevices: Map<string, HarnessSessionDeviceTarget> = readStoredHarnessDevices()
   private heroBranch: string | null = null
   private heroBranchRequest = 0
   private devices: RemoteDeviceSnapshot[] = []
@@ -371,6 +492,8 @@ export class RemoteProjectsController {
   private deviceError: string | null = null
   private mirrorSessionIds = new Set<string>()
   private mirrorTargets = new Map<string, { alias: string; remoteId: string }>()
+  private mirrorParents = new Map<string, string>()
+  private mirrorModes = new Map<string, string>()
   private mainViewLocalId: string | null = null
   private renameRequest: RemoteRenameRequest | null = null
   private archiveConfirmRequest: RemoteArchiveConfirmRequest | null = null
@@ -379,6 +502,7 @@ export class RemoteProjectsController {
   private pausedByVisibility = false
   private activeSession: ActiveRemoteSession | null = null
   private addProjectDialogOpen = false
+  private workspaceHeaderAddActive = false
   private addProjectDefaultAlias: string | null = null
 
   private stream: RemoteProjectsStreamConnection | null = null
@@ -407,6 +531,7 @@ export class RemoteProjectsController {
     this.api = api
     this.nav = nav
     this.snapshot = this.buildSnapshot()
+    if (this.heroDevice !== 'local') void this.refreshHeroHarnessCatalog()
 
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       this.visibilityListener = () => {
@@ -447,6 +572,18 @@ export class RemoteProjectsController {
       heroModel: this.heroModel,
       heroPermissionMode: this.heroPermissionMode,
       heroAgentPreset: this.heroAgentPreset,
+      heroHarness: this.heroHarness === null ? null : { ...this.heroHarness },
+      heroHarnessModel: this.heroHarnessModel,
+      heroHarnessEffort: this.heroHarnessEffort,
+      heroHarnessPermissions: this.heroHarnessPermissions,
+      heroHarnessSessionMode: this.heroHarnessSessionMode,
+      heroHarnessCatalog: this.heroHarnessCatalog,
+      heroHarnessCatalogLoading: this.heroHarnessCatalogLoading,
+      heroHarnessOptions: this.heroHarnessOptions,
+      heroHarnessOptionsLoading: this.heroHarnessOptionsLoading,
+      heroHarnessOptionsError: this.heroHarnessOptionsError,
+      heroHarnessError: this.heroHarnessError,
+      heroHarnessLaunching: this.heroHarnessActiveLaunchSeq !== null,
       heroBranch: this.heroBranch,
       devices: this.devices,
       config: this.config,
@@ -460,6 +597,7 @@ export class RemoteProjectsController {
       archiveConfirmRequest: this.archiveConfirmRequest,
       addProjectDialogOpen: this.addProjectDialogOpen,
       addProjectDefaultAlias: this.addProjectDefaultAlias,
+      workspaceHeaderAddActive: this.workspaceHeaderAddActive,
     }
   }
 
@@ -499,6 +637,7 @@ export class RemoteProjectsController {
       this.heroModel = null
       this.heroAgentPreset = null
       this.heroBranch = null
+      this.resetHeroHarness()
       writeStoredHeroDevice('local')
     }
   }
@@ -534,6 +673,8 @@ export class RemoteProjectsController {
       this.applyDevices(res.devices, res.config)
       this.applyMirrorIds(res.mirrors)
       this.setMirrorTargets(res.mirrorTargets)
+      this.setMirrorParents(res.mirrorParents)
+      this.setMirrorModes(res.mirrorModes)
       this.loadingDevices = false
       this.commit()
 
@@ -571,6 +712,8 @@ export class RemoteProjectsController {
       this.applyDevices(res.devices)
       this.applyMirrorIds(res.mirrors)
       this.setMirrorTargets(res.mirrorTargets)
+      this.setMirrorParents(res.mirrorParents)
+      this.setMirrorModes(res.mirrorModes)
     } catch (error) {
       if (this.disposed) return
       this.deviceError = error instanceof Error ? error.message : String(error)
@@ -599,6 +742,7 @@ export class RemoteProjectsController {
     this.heroModel = null
     this.heroPermissionMode = 'workspace-write'
     this.heroAgentPreset = null
+    this.resetHeroHarness()
     this.heroBranch = null
     if (this.heroWorkspace !== null && this.heroWorkspace.alias !== next) this.heroWorkspace = null
     writeStoredHeroDevice(next)
@@ -608,14 +752,17 @@ export class RemoteProjectsController {
       if (snap !== undefined && (snap.stale || snap.status === 'idle')) {
         void this.syncDevices({ alias: next, force: false })
       }
+      void this.refreshHeroHarnessCatalog()
     }
   }
 
   selectHeroWorkspace(target: { alias: string; projectPath: string; projectTitle: string }): void {
+    this.heroHarnessLaunchSeq += 1
     this.heroWorkspace = { alias: target.alias, path: target.projectPath, title: target.projectTitle }
     this.heroBranch = null
     this.commit()
     void this.refreshHeroBranch()
+    if (this.heroHarness !== null) void this.refreshHeroHarnessOptions(true)
   }
 
   selectHeroModel(selection: RemoteModelSelection | null): void {
@@ -630,7 +777,166 @@ export class RemoteProjectsController {
 
   selectHeroAgentPreset(id: string | null): void {
     this.heroAgentPreset = id === null || id.trim() === '' ? null : id.trim()
+    this.clearHeroHarnessSelection()
     this.commit()
+  }
+
+  selectHeroHarness(selection: HeroHarnessSelection | null, defaults: HeroHarnessDefaults = {}): void {
+    if (selection === null) {
+      this.clearHeroHarnessSelection()
+      this.commit()
+      return
+    }
+    this.heroHarnessLaunchSeq += 1
+    this.heroHarness = { ...selection, source: { ...selection.source } as RemoteHarnessSource }
+    this.heroHarnessModel = defaults.model !== undefined && defaults.model.trim() !== '' ? defaults.model.trim() : null
+    this.heroHarnessEffort = defaults.reasoningEffort !== undefined && defaults.reasoningEffort.trim() !== '' ? defaults.reasoningEffort.trim() : null
+    this.heroHarnessPermissions = defaults.permissions ?? 'auto'
+    this.heroHarnessSessionMode = defaults.sessionMode !== undefined && defaults.sessionMode.trim() !== '' ? defaults.sessionMode.trim() : null
+    this.resetHeroHarnessOptionsState()
+    this.heroHarnessError = null
+    this.commit()
+    void this.refreshHeroHarnessOptions()
+  }
+
+  selectHeroHarnessModel(patch: { model?: string | null; reasoningEffort?: string | null; sessionMode?: string | null }): void {
+    if (patch.model !== undefined) this.heroHarnessModel = patch.model !== null && patch.model.trim() !== '' ? patch.model.trim() : null
+    if (patch.reasoningEffort !== undefined) this.heroHarnessEffort = patch.reasoningEffort !== null && patch.reasoningEffort.trim() !== '' ? patch.reasoningEffort.trim() : null
+    if (patch.sessionMode !== undefined) this.heroHarnessSessionMode = patch.sessionMode !== null && patch.sessionMode.trim() !== '' ? patch.sessionMode.trim() : null
+    this.commit()
+    if (patch.model !== undefined) void this.refreshHeroHarnessOptions()
+  }
+
+  selectHeroHarnessPermissions(mode: RemoteHarnessPermissionMode): void {
+    if (mode !== 'auto' && mode !== 'manual') return
+    this.heroHarnessPermissions = mode
+    this.commit()
+  }
+
+  clearHeroHarnessError(): void {
+    if (this.heroHarnessError === null) return
+    this.heroHarnessError = null
+    this.commit()
+  }
+
+  rejectHeroHarnessImages(): void {
+    this.heroHarnessError = tt('projects.hero.harnessTextOnly')
+    this.commit()
+  }
+
+  harnessDeviceForSession(sessionId: string): HarnessSessionDeviceTarget | undefined {
+    return this.harnessSessionDevices.get(sessionId)
+  }
+
+  private clearHeroHarnessSelection(): void {
+    this.heroHarnessLaunchSeq += 1
+    this.heroHarness = null
+    this.heroHarnessError = null
+    this.resetHeroHarnessOptionsState()
+  }
+
+  private resetHeroHarnessOptionsState(): void {
+    this.heroHarnessOptions = null
+    this.heroHarnessOptionsLoading = false
+    this.heroHarnessOptionsError = null
+    this.heroHarnessOptionsKey = ''
+    this.heroHarnessOptionsAt = Number.NEGATIVE_INFINITY
+    this.heroHarnessOptionsRequest += 1
+    this.heroHarnessOptionsInFlight = null
+    this.heroHarnessOptionsInFlightKey = ''
+    this.heroHarnessOptionsInFlightGen = 0
+  }
+
+  private resetHeroHarness(): void {
+    this.clearHeroHarnessSelection()
+    this.heroHarnessModel = null
+    this.heroHarnessEffort = null
+    this.heroHarnessPermissions = 'auto'
+    this.heroHarnessSessionMode = null
+  }
+
+  refreshHeroHarnessCatalog(force = false): Promise<void> {
+    if (typeof this.api.listRemoteHarnessCatalog !== 'function' || this.disposed) return Promise.resolve()
+    if (this.heroHarnessCatalogInFlight !== null) return this.heroHarnessCatalogInFlight
+    if (!force && Date.now() - this.heroHarnessCatalogAt < HARNESS_CATALOG_CACHE_MS) return Promise.resolve()
+    const load = this.api.listRemoteHarnessCatalog
+    this.heroHarnessCatalogLoading = true
+    this.commit()
+    let tracked: Promise<void> | null = null
+    tracked = Promise.resolve(load.call(this.api)).then((catalog) => {
+      if (this.disposed) return
+      this.heroHarnessCatalog = catalog !== undefined && Array.isArray(catalog.adapters) && Array.isArray(catalog.profiles)
+        ? catalog
+        : emptyHarnessCatalog()
+      this.heroHarnessCatalogAt = Date.now()
+    }, () => {
+      // Keep the last known catalog when a background refresh fails.
+    }).finally(() => {
+      if (this.disposed) return
+      this.heroHarnessCatalogLoading = false
+      if (this.heroHarnessCatalogInFlight === tracked) this.heroHarnessCatalogInFlight = null
+      this.commit()
+    })
+    this.heroHarnessCatalogInFlight = tracked
+    return tracked
+  }
+
+  refreshHeroHarnessOptions(force = false): Promise<void> {
+    const harness = this.heroHarness
+    const workspace = this.heroWorkspace
+    if (harness === null || workspace === null || workspace.alias !== this.heroDevice || typeof this.api.getRemoteHarnessOptions !== 'function') {
+      if (this.heroHarnessOptions !== null || this.heroHarnessOptionsLoading) {
+        this.heroHarnessOptions = null
+        this.heroHarnessOptionsLoading = false
+        this.heroHarnessOptionsKey = ''
+        this.heroHarnessOptionsRequest += 1
+        this.commit()
+      }
+      return Promise.resolve()
+    }
+    const key = JSON.stringify([harness.source, workspace.alias, workspace.path, this.heroHarnessModel])
+    if (!force && this.heroHarnessOptions !== null && this.heroHarnessOptionsKey === key && Date.now() - this.heroHarnessOptionsAt < HARNESS_OPTIONS_CACHE_MS) {
+      return Promise.resolve()
+    }
+    if (this.heroHarnessOptionsInFlight !== null && this.heroHarnessOptionsInFlightGen === this.heroHarnessOptionsRequest && this.heroHarnessOptionsInFlightKey === key) {
+      return this.heroHarnessOptionsInFlight
+    }
+    const probe = this.api.getRemoteHarnessOptions
+    const request = ++this.heroHarnessOptionsRequest
+    this.heroHarnessOptionsLoading = true
+    this.heroHarnessOptionsError = null
+    this.commit()
+    const params: RemoteHarnessOptionsParams = {
+      alias: workspace.alias,
+      cwd: workspace.path,
+      source: { ...harness.source },
+      ...(this.heroHarnessModel !== null ? { model: this.heroHarnessModel } : {}),
+      ...(force ? { refresh: true } : {}),
+    }
+    let tracked: Promise<void> | null = null
+    tracked = Promise.resolve(probe.call(this.api, params)).then((options) => {
+      if (this.disposed || request !== this.heroHarnessOptionsRequest) return
+      this.heroHarnessOptions = options
+      this.heroHarnessOptionsKey = key
+      this.heroHarnessOptionsAt = Date.now()
+      this.heroHarnessOptionsError = null
+    }, (error: unknown) => {
+      if (this.disposed || request !== this.heroHarnessOptionsRequest) return
+      this.heroHarnessOptionsError = error instanceof Error && error.message !== '' ? error.message : tt('projects.hero.harnessOptionsRetry')
+    }).finally(() => {
+      if (this.heroHarnessOptionsInFlight === tracked) {
+        this.heroHarnessOptionsInFlight = null
+        this.heroHarnessOptionsInFlightKey = ''
+        this.heroHarnessOptionsInFlightGen = 0
+      }
+      if (this.disposed || request !== this.heroHarnessOptionsRequest) return
+      this.heroHarnessOptionsLoading = false
+      this.commit()
+    })
+    this.heroHarnessOptionsInFlight = tracked
+    this.heroHarnessOptionsInFlightKey = key
+    this.heroHarnessOptionsInFlightGen = request
+    return tracked
   }
 
   private async refreshHeroBranch(): Promise<void> {
@@ -649,10 +955,23 @@ export class RemoteProjectsController {
     }
   }
 
-  sendHeroRemotePrompt(prompt: string, images: readonly Omit<RemoteDraftImage, 'id'>[] = []): void {
+  async sendHeroRemotePrompt(
+    prompt: string,
+    images: readonly Omit<RemoteDraftImage, 'id'>[] = [],
+    onSubmitted?: () => void,
+  ): Promise<void> {
+    if (this.heroHarness !== null) {
+      if (images.length > 0) {
+        this.rejectHeroHarnessImages()
+        return Promise.resolve()
+      }
+      if (prompt.trim() === '') return Promise.resolve()
+      await this.launchHeroHarnessSession(prompt, onSubmitted)
+      return
+    }
     const target = this.heroWorkspace
-    if (target === null || target.alias !== this.heroDevice) return
-    if (prompt.trim() === '' && images.length === 0) return
+    if (target === null || target.alias !== this.heroDevice) return Promise.resolve()
+    if (prompt.trim() === '' && images.length === 0) return Promise.resolve()
     const device = this.devices.find(d => d.alias === target.alias)
     const model = this.heroModel ?? device?.defaultModel ?? null
     const agentPreset = this.heroAgentPreset ?? (device?.agentPresets ?? []).find(preset => preset.isDefault === true)?.id ?? null
@@ -675,6 +994,83 @@ export class RemoteProjectsController {
     if (images.length > 0) this.appendDraftImages(images)
     this.setDraftPrompt(prompt)
     this.sendPrompt()
+    return Promise.resolve()
+  }
+
+  private validatedHarnessEffort(): string | null {
+    const effort = this.heroHarnessEffort
+    if (effort === null) return null
+    const options = this.heroHarnessOptions
+    if (options === null) return effort
+    const model = this.heroHarnessModel ?? options.currentModel
+    const matched = model !== undefined ? options.models.find(item => item.value === model) : undefined
+    if (matched?.efforts !== undefined && !matched.efforts.includes(effort)) return null
+    return effort
+  }
+
+  private recordHarnessSessionDevice(sessionId: string, target: { alias: string; path: string }): void {
+    this.harnessSessionDevices.set(sessionId, { alias: target.alias, projectPath: target.path })
+    while (this.harnessSessionDevices.size > HARNESS_SESSION_DEVICES_LIMIT) {
+      const oldest = this.harnessSessionDevices.keys().next().value
+      if (oldest === undefined) break
+      this.harnessSessionDevices.delete(oldest)
+    }
+    writeStoredHarnessDevices(this.harnessSessionDevices)
+  }
+
+  private async launchHeroHarnessSession(prompt: string, onSubmitted?: () => void): Promise<void> {
+    const harness = this.heroHarness
+    const target = this.heroWorkspace
+    if (harness === null || target === null || target.alias !== this.heroDevice) return
+    if (this.heroHarnessActiveLaunchSeq !== null) return
+    if (typeof this.api.launchRemoteHarness !== 'function' || typeof this.nav.openNativeSession !== 'function') {
+      this.heroHarnessError = tt('projects.hero.harnessStartFailed')
+      this.commit()
+      return
+    }
+    const launch = this.api.launchRemoteHarness
+    const effort = this.validatedHarnessEffort()
+    const params: RemoteHarnessLaunchParams = {
+      alias: target.alias,
+      cwd: target.path,
+      source: { ...harness.source },
+      ...(this.heroHarnessModel !== null ? { model: this.heroHarnessModel } : {}),
+      ...(effort !== null ? { reasoningEffort: effort } : {}),
+      permissions: this.heroHarnessPermissions,
+      ...(this.heroHarnessSessionMode !== null ? { sessionMode: this.heroHarnessSessionMode } : {}),
+      firstMessage: prompt,
+      requestId: harnessLaunchRequestId(),
+    }
+    const attempt = ++this.heroHarnessLaunchSeq
+    this.heroHarnessActiveLaunchSeq = attempt
+    this.heroHarnessError = null
+    this.commit()
+    try {
+      const opened = await launch.call(this.api, params)
+      if (this.disposed) return
+      this.recordHarnessSessionDevice(opened.sessionId, target)
+      if (attempt !== this.heroHarnessLaunchSeq) return
+      const prev = this.activeSession
+      if (prev !== null) {
+        if (prev.sessionId !== null) this.sendOrQueue({ type: 'unsubscribe', alias: prev.alias, sessionId: prev.sessionId })
+        this.activeSession = null
+        this.panelActive = false
+      }
+      this.heroHarnessActiveLaunchSeq = null
+      this.commit()
+      try { onSubmitted?.() } catch { /* Composer already cleared or unmounted. */ }
+      try { await this.nav.ensureSessionListed?.(opened.sessionId) } catch { /* openNativeSession still runs */ }
+      if (this.disposed || attempt !== this.heroHarnessLaunchSeq) return
+      this.nav.openNativeSession(opened.sessionId)
+    } catch (error) {
+      if (this.disposed || attempt !== this.heroHarnessLaunchSeq) return
+      this.heroHarnessError = error instanceof Error && error.message !== '' ? error.message : tt('projects.hero.harnessStartFailed')
+    } finally {
+      if (this.heroHarnessActiveLaunchSeq === attempt) {
+        this.heroHarnessActiveLaunchSeq = null
+        if (!this.disposed) this.commit()
+      }
+    }
   }
 
   private async sendMirroredHeroPrompt(
@@ -712,7 +1108,7 @@ export class RemoteProjectsController {
       this.setDraftPrompt(prompt)
       const active = this.activeSession
       if (active !== null) {
-        this.activeSession = { ...active, error: error instanceof Error ? error.message : String(error) }
+        this.activeSession = { ...active, error: error instanceof Error ? error.message : String(error), errorSource: 'send' }
         this.commit()
       }
     }
@@ -799,6 +1195,12 @@ export class RemoteProjectsController {
     this.commit()
   }
 
+  setWorkspaceHeaderAddActive(active: boolean): void {
+    if (this.workspaceHeaderAddActive === active) return
+    this.workspaceHeaderAddActive = active
+    this.commit()
+  }
+
   private applyMirrorIds(ids: unknown): void {
     if (!Array.isArray(ids)) return
     const next = new Set(this.mirrorSessionIds)
@@ -832,16 +1234,45 @@ export class RemoteProjectsController {
     this.mirrorTargets = merged
   }
 
+  private setMirrorParents(parents: unknown): void {
+    if (parents === null || typeof parents !== 'object' || Array.isArray(parents)) return
+    const merged = new Map(this.mirrorParents)
+    for (const [localId, parentLocalId] of Object.entries(parents)) {
+      if (localId !== '' && typeof parentLocalId === 'string' && parentLocalId !== '') {
+        merged.set(localId, parentLocalId)
+      }
+    }
+    this.mirrorParents = merged
+  }
+
+  private setMirrorModes(modes: unknown): void {
+    if (modes === null || typeof modes !== 'object' || Array.isArray(modes)) return
+    const merged = new Map(this.mirrorModes)
+    for (const [localId, mode] of Object.entries(modes)) {
+      if (localId !== '' && (mode === 'continuable' || mode === 'one-shot')) merged.set(localId, mode)
+    }
+    this.mirrorModes = merged
+  }
+
+  mirrorParentLocalId(localSessionId: string): string | undefined {
+    return this.mirrorParents.get(localSessionId)
+  }
+
+  mirrorModeOf(localSessionId: string): string | undefined {
+    return this.mirrorModes.get(localSessionId)
+  }
+
+  acceptMirrorMeta(meta: { mirrors?: unknown; mirrorTargets?: unknown; mirrorParents?: unknown; mirrorModes?: unknown }): void {
+    if (meta.mirrors !== undefined) this.applyMirrorIds(meta.mirrors)
+    if (meta.mirrorTargets !== undefined) this.setMirrorTargets(meta.mirrorTargets)
+    if (meta.mirrorParents !== undefined) this.setMirrorParents(meta.mirrorParents)
+    if (meta.mirrorModes !== undefined) this.setMirrorModes(meta.mirrorModes)
+    this.commit()
+  }
+
   remoteTargetForLocal(localSessionId: string): { alias: string; remoteId: string } | undefined {
     const hit = this.mirrorTargets.get(localSessionId)
     return hit === undefined ? undefined : { ...hit }
-  }
-
-  localMirrorIdForRemote(alias: string, remoteId: string): string | undefined {
-    for (const [localId, target] of this.mirrorTargets) {
-      if (target.alias === alias && target.remoteId === remoteId) return localId
-    }
-    return undefined
   }
 
   mirrorTargetsForAlias(alias: string): Array<{ localId: string; remoteId: string }> {
@@ -901,6 +1332,8 @@ export class RemoteProjectsController {
     }
     if (res.mirrors !== undefined) this.applyMirrorIds(res.mirrors)
     if (res.mirrorTargets !== undefined) this.setMirrorTargets(res.mirrorTargets)
+    if (res.mirrorParents !== undefined) this.setMirrorParents(res.mirrorParents)
+    if (res.mirrorModes !== undefined) this.setMirrorModes(res.mirrorModes)
     if (typeof res.result?.localMirrorId === 'string' && res.result.localMirrorId !== '') {
       this.mirrorSessionIds.add(res.result.localMirrorId)
     }
@@ -1016,7 +1449,7 @@ export class RemoteProjectsController {
     const create = this.api.createMirrorSession
     const openNative = this.nav.openNativeSession
     if (typeof create !== 'function' || typeof openNative !== 'function') return null
-    let opened: { sessionId: string; mirrorSessionIds: string[]; mirrorTargets?: MirrorTargetSummary[] }
+    let opened: { sessionId: string; mirrorSessionIds: string[]; mirrorTargets?: MirrorTargetSummary[]; mirrorParents?: Record<string, string>; mirrorModes?: Record<string, string> }
     try {
       opened = await create.call(this.api, {
         alias: target.alias,
@@ -1034,8 +1467,13 @@ export class RemoteProjectsController {
       if (typeof id === 'string' && id !== '') this.mirrorSessionIds.add(id)
     }
     this.mirrorSessionIds.add(opened.sessionId)
-    if (opened.mirrorTargets !== undefined) this.setMirrorTargets(opened.mirrorTargets)
-    else this.mirrorTargets.set(opened.sessionId, { alias: target.alias, remoteId: opened.sessionId })
+    if (opened.mirrorTargets !== undefined) {
+      this.setMirrorTargets(opened.mirrorTargets)
+    } else {
+      this.mirrorTargets.set(opened.sessionId, { alias: target.alias, remoteId: opened.sessionId })
+    }
+    if (opened.mirrorParents !== undefined) this.setMirrorParents(opened.mirrorParents)
+    if (opened.mirrorModes !== undefined) this.setMirrorModes(opened.mirrorModes)
     const prev = this.activeSession
     if (prev !== null) {
       if (prev.sessionId !== null) this.sendOrQueue({ type: 'unsubscribe', alias: prev.alias, sessionId: prev.sessionId })
@@ -1066,7 +1504,7 @@ export class RemoteProjectsController {
     const mirror = this.api.mirrorRemoteSession
     const openNative = this.nav.openNativeSession
     if (typeof mirror !== 'function' || typeof openNative !== 'function') return false
-    let opened: { sessionId: string; mirrorSessionIds: string[]; title?: string; mirrorTargets?: MirrorTargetSummary[] }
+    let opened: { sessionId: string; mirrorSessionIds: string[]; title?: string; mirrorTargets?: MirrorTargetSummary[]; mirrorParents?: Record<string, string>; mirrorModes?: Record<string, string> }
     try {
       opened = await mirror.call(this.api, { alias: target.alias, sessionId: target.sessionId })
     } catch {
@@ -1076,8 +1514,13 @@ export class RemoteProjectsController {
       if (typeof id === 'string' && id !== '') this.mirrorSessionIds.add(id)
     }
     this.mirrorSessionIds.add(opened.sessionId)
-    if (opened.mirrorTargets !== undefined) this.setMirrorTargets(opened.mirrorTargets)
-    else this.mirrorTargets.set(opened.sessionId, { alias: target.alias, remoteId: target.sessionId })
+    if (opened.mirrorTargets !== undefined) {
+      this.setMirrorTargets(opened.mirrorTargets)
+    } else {
+      this.mirrorTargets.set(opened.sessionId, { alias: target.alias, remoteId: target.sessionId })
+    }
+    if (opened.mirrorParents !== undefined) this.setMirrorParents(opened.mirrorParents)
+    if (opened.mirrorModes !== undefined) this.setMirrorModes(opened.mirrorModes)
     const prev = this.activeSession
     if (prev !== null) {
       if (prev.sessionId !== null) this.sendOrQueue({ type: 'unsubscribe', alias: prev.alias, sessionId: prev.sessionId })
@@ -1130,6 +1573,7 @@ export class RemoteProjectsController {
         loading: true,
         loadingMore: false,
         error: null,
+        errorSource: null,
         watchState: 'connecting',
         streamingTurn: null,
         queuedPrompts: [],
@@ -1215,6 +1659,7 @@ export class RemoteProjectsController {
       loading: false,
       loadingMore: false,
       error: null,
+      errorSource: null,
       watchState: 'idle',
       streamingTurn: null,
       queuedPrompts: [],
@@ -1377,7 +1822,7 @@ export class RemoteProjectsController {
       error: null,
     })
     try {
-      const file = await readFile.call(this.api, { alias: active.alias, cwd: active.cwd || active.projectPath, path })
+      const file = await readFile.call(this.api, { alias: active.alias, cwd: localWorkingDirectoryOf(active), path })
       if (this.disposed) return
       const cur = this.activeSession
       if (cur === null || cur.alias !== active.alias || cur.rightPanel.filePath !== path) return
@@ -1420,7 +1865,7 @@ export class RemoteProjectsController {
     try {
       const result = await writeFile.call(this.api, {
         alias: active.alias,
-        cwd: active.cwd || active.projectPath,
+        cwd: localWorkingDirectoryOf(active),
         path,
         content,
       })
@@ -1453,7 +1898,7 @@ export class RemoteProjectsController {
     try {
       const git = await readGit.call(this.api, {
         alias: active.alias,
-        cwd: active.cwd || active.projectPath,
+        cwd: localWorkingDirectoryOf(active),
         ...(path !== undefined ? { path } : {}),
       })
       if (this.disposed) return
@@ -1560,7 +2005,7 @@ export class RemoteProjectsController {
     const active = this.activeSession
     if (active === null || active.sessionId === null || this.disposed) return
     const { alias, sessionId } = active
-    this.activeSession = { ...active, loading: active.items.length === 0, error: null }
+    this.activeSession = { ...active, loading: active.items.length === 0, error: null, errorSource: null }
     this.commit()
     try {
       const page = await this.api.readRemoteSession({ alias, sessionId, limit: 40 })
@@ -1574,6 +2019,7 @@ export class RemoteProjectsController {
         ...this.activeSession,
         loading: false,
         error: error instanceof Error ? error.message : String(error),
+        errorSource: 'read',
       }
       this.commit()
     }
@@ -1582,7 +2028,7 @@ export class RemoteProjectsController {
   clearError(): void {
     const active = this.activeSession
     if (active === null || active.error === null) return
-    this.activeSession = { ...active, error: null }
+    this.activeSession = { ...active, error: null, errorSource: null }
     this.commit()
   }
 
@@ -1591,7 +2037,7 @@ export class RemoteProjectsController {
     if (active === null || active.sessionId === null || active.loadingMore || !active.hasMoreBefore) return
     if (active.earliestSeq === null) return
     const { alias, sessionId, earliestSeq, fileVersion } = active
-    this.activeSession = { ...active, loadingMore: true, error: null }
+    this.activeSession = { ...active, loadingMore: true, error: null, errorSource: null }
     this.commit()
     try {
       const page = await this.api.readRemoteSession({
@@ -1621,6 +2067,7 @@ export class RemoteProjectsController {
         ...this.activeSession,
         loadingMore: false,
         error: error instanceof Error ? error.message : String(error),
+        errorSource: 'read',
       }
       this.commit()
     }
@@ -1646,7 +2093,7 @@ export class RemoteProjectsController {
     const active = this.activeSession
     if (active === null) return
     if (active.queuedPrompts.length >= 20) {
-      this.activeSession = { ...active, error: tt('projects.composer.queueFull') }
+      this.activeSession = { ...active, error: tt('projects.composer.queueFull'), errorSource: 'send' }
       this.commit()
       return
     }
@@ -1662,6 +2109,7 @@ export class RemoteProjectsController {
       draftPrompt: '',
       draftImages: [],
       error: null,
+      errorSource: null,
       queuedPrompts: [...active.queuedPrompts, item],
     }
     this.commit()
@@ -1757,6 +2205,7 @@ export class RemoteProjectsController {
       ...active,
       ...(queuedItem === undefined ? { draftPrompt: '', draftImages: [] } : {}),
       error: null,
+      errorSource: null,
     }
     this.commit()
     this.ensureStreamOpen()
@@ -1791,7 +2240,7 @@ export class RemoteProjectsController {
     this.pendingPromptSends.delete(requestId)
     const active = this.activeSession
     if (active !== null) {
-      this.activeSession = { ...active, error: null }
+      this.activeSession = { ...active, error: null, errorSource: null }
       this.commit()
     }
     return true
@@ -1816,6 +2265,7 @@ export class RemoteProjectsController {
         draftImages: active.draftImages.length === 0 ? [...pending.images] : active.draftImages,
       } : {}),
       error: error.message,
+      errorSource: 'send',
     }
     this.commit()
     return true
@@ -1837,6 +2287,7 @@ export class RemoteProjectsController {
       ...active,
       ...(clearDraft ? { draftPrompt: '', draftImages: [] } : {}),
       error: null,
+      errorSource: null,
       running: true,
       turnStartedAt: nowMs,
       streamingTurn: {
@@ -1919,6 +2370,7 @@ export class RemoteProjectsController {
       turnStartedAt: undefined,
       streamingTurn: null,
       error: error.message,
+      errorSource: 'send',
     }
     this.syncRunningToDevices(current.alias, current.sessionId, false)
     this.commit()
@@ -2116,6 +2568,7 @@ export class RemoteProjectsController {
             streamingTurn: null,
             watchState: 'error',
             error: reason ?? 'stream disconnected',
+            errorSource: 'send',
           }
         } else if (active.sessionId !== null) {
           this.activeSession = {
@@ -2192,10 +2645,13 @@ export class RemoteProjectsController {
     const nextStreaming = options.clearStreamingTurn ? null : active.streamingTurn
     const nextRunning = nextStreaming !== null ? true : page.running
     const afterTransportError = this.consumeTransportError(active.error)
+    const nextError = options.clearError || active.errorSource === 'read' ? null : afterTransportError
     this.activeSession = {
       ...active,
       title: page.title ?? active.title,
       cwd: page.cwd ?? active.cwd,
+      workingDirectory: page.workingDirectory !== undefined ? page.workingDirectory : active.workingDirectory,
+      workingDirectoryHost: page.workingDirectoryHost !== undefined ? page.workingDirectoryHost : active.workingDirectoryHost,
       model: active.modelOverride ? active.modelOverride.model : (page.model ?? active.model),
       provider: active.modelOverride ? active.modelOverride.provider : (page.provider ?? active.provider),
       reasoningEffort: active.modelOverride ? active.modelOverride.reasoningEffort : (page.reasoningEffort ?? active.reasoningEffort),
@@ -2215,7 +2671,8 @@ export class RemoteProjectsController {
       hasMoreBefore,
       totalItems: page.unchanged ? active.totalItems : Math.max(page.totalItems, items.length),
       loading: false,
-      error: options.clearError ? null : afterTransportError,
+      error: nextError,
+      errorSource: nextError === null ? null : active.errorSource,
       watchState: this.panelActive ? 'watching' : 'idle',
       transport: page.transport,
     }
@@ -2288,6 +2745,7 @@ export class RemoteProjectsController {
           streamingTurn: null,
           loading: false,
           error: error instanceof Error ? error.message : String(error),
+          errorSource: 'send',
         }
         this.syncRunningToDevices(alias, sessionId, false)
         this.commit()
@@ -2312,6 +2770,7 @@ export class RemoteProjectsController {
       const merged = mergeSessionItems(active.items, frame.items)
       const nextRunning = active.streamingTurn !== null ? true : frame.running
       const afterTransportError = this.consumeTransportError(active.error)
+      const nextError = active.errorSource === 'read' ? null : afterTransportError
       this.activeSession = {
         ...active,
         title: frame.title ?? active.title,
@@ -2332,7 +2791,8 @@ export class RemoteProjectsController {
         latestSeq: frame.latestSeq ?? (merged.length > 0 ? merged[merged.length - 1]!.seq : active.latestSeq),
         totalItems: Math.max(active.totalItems, merged.length),
         loading: false,
-        error: afterTransportError,
+        error: nextError,
+        errorSource: nextError === null ? null : active.errorSource,
         watchState: 'watching',
         transport: frame.transport,
       }
@@ -2347,11 +2807,14 @@ export class RemoteProjectsController {
 
     if (frame.type === 'status') {
       if (active.alias !== frame.alias || active.sessionId !== frame.sessionId) return
+      const recoveredRead = frame.state === 'watching' && active.errorSource === 'read'
+      const error = frame.error !== undefined ? frame.error : (frame.state !== 'error' && !recoveredRead ? this.consumeTransportError(active.error) : recoveredRead ? null : active.error)
       this.activeSession = {
         ...active,
         watchState: frame.state === 'paused' ? 'idle' : frame.state,
         loading: frame.state === 'error' ? false : active.loading,
-        error: frame.error !== undefined ? frame.error : (frame.state !== 'error' ? this.consumeTransportError(active.error) : active.error),
+        error,
+        errorSource: frame.error !== undefined ? 'read' : (error === null ? null : active.errorSource),
       }
       this.commit()
       return
@@ -2458,6 +2921,7 @@ export class RemoteProjectsController {
           sessionId: nextSessionId,
           title: active.title || nextSessionId,
           error: null,
+          errorSource: null,
         }
         this.commit()
         void this.finalizeCompletedTurn(active.alias, nextSessionId, turnRequestId)
@@ -2481,6 +2945,7 @@ export class RemoteProjectsController {
               : active.draftImages,
           } : {}),
           error: frame.ok ? null : (frame.error ?? 'remote turn failed'),
+          errorSource: frame.ok ? null : 'send',
         }
         this.syncRunningToDevices(active.alias, nextSessionId, false)
         this.commit()
@@ -2518,6 +2983,7 @@ export class RemoteProjectsController {
             : active.draftImages,
         } : {}),
         error: frame.error,
+        errorSource: frame.requestId !== undefined ? 'send' : 'read',
       }
       if (clearTurn) this.syncRunningToDevices(active.alias, active.sessionId, false)
       this.commit()

@@ -48,6 +48,11 @@ export interface HostTurnHelloRequest {
   op: 'hello'
 }
 
+export interface HostTurnSessionStatesRequest {
+  op: 'session-states'
+  sessionIds: string[]
+}
+
 export interface HostTurnForkSideRequest {
   op: 'fork-side'
   requestId: string
@@ -82,6 +87,15 @@ export interface HostTurnSubagentInterruptRequest {
   childSessionId: string
 }
 
+export interface HostTurnSelectModelRequest {
+  op: 'select-model'
+  sessionId: string
+  provider: string
+  model: string
+  reasoningEffort?: string
+  subagent?: boolean
+}
+
 export type HostTurnRequest =
   | HostTurnPromptRequest
   | HostTurnListPresetsRequest
@@ -91,8 +105,10 @@ export type HostTurnRequest =
   | HostTurnSessionActionRequest
   | HostTurnListReadingRequest
   | HostTurnHelloRequest
+  | HostTurnSessionStatesRequest
   | HostTurnSubagentPromptRequest
   | HostTurnSubagentInterruptRequest
+  | HostTurnSelectModelRequest
 
 export type HostTurnResponse =
   | { type: 'ready'; pid: number }
@@ -110,6 +126,7 @@ export type HostTurnResponse =
     reading?: RemoteSessionReading
   }
   | { type: 'reading-list'; items: Array<{ sessionId: string } & RemoteSessionReading> }
+  | { type: 'session-states'; states: Array<{ sessionId: string; running: boolean }> }
   | { type: 'event'; event: RemoteTurnLiveEvent }
   | { type: 'heartbeat' }
   | { type: 'done'; ok: boolean; cancelled?: boolean; error?: string }
@@ -117,4 +134,5 @@ export type HostTurnResponse =
   | { type: 'accepted-queue' }
   | { type: 'accepted-subagent'; messageId?: string }
   | { type: 'accepted-interrupt' }
+  | { type: 'selected-model' }
   | { type: 'error'; error: string; code?: string; details?: unknown }

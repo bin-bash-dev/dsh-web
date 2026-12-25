@@ -54,13 +54,8 @@
 - id: fact-ledger
   name: ./fact-ledger.mjs
 
-# The harness rejects only explicit routes, so this guard also checks inherited
-# and forked delegations against the session allowlist. Missing policy data
-# fails open to preserve the host's delegation behavior.
-- id: subagent-routes
-  name: ./subagent-routes.mjs
-
-# Deny coordinator-only tools and foreground waits for delegated callers.
+# Deny coordinator-only tools and foreground waits for delegated callers,
+# and refuse non-readonly tools until plan approval.
 # `ctx.tools.guard()` keeps the declared tool surface and prompt prefix stable;
 # unreadable host facts fail open.
 - id: dispatch-guard

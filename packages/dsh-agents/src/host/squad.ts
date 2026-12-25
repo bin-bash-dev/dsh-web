@@ -4,7 +4,7 @@
  */
 import type { RunRecord, TeamDefinition } from '../protocol.ts'
 import { sortTeams } from '../core/definition.ts'
-import { harnessTargetHandle, memberTargetHandle } from './team-delegate.ts'
+import { createMemberTargetResolver, harnessTargetHandle } from './team-delegate.ts'
 
 export interface SquadRunView {
   readonly run: RunRecord
@@ -96,8 +96,8 @@ export function squadContextText(
   }
   lines.push(
     '',
-    'Prefer agents_delegate when that tool is visible: target is the member handle listed above (or the member name) and prompt is the concrete task; the Host applies the preset, model pin and brief itself. A harness member is started the same way and stays an external one-shot run.',
-    'Start each preset member with the subagent tool:',
+    'Start every member with agents_delegate whenever that tool is visible: target is the member handle listed above (or the member name) and prompt is the concrete task. The Host applies the preset or harness, model pin and full brief itself, and registers each DSH teammate session for the member-brief system-prompt section. Do not start a squad member with subagent or a per-harness tool directly while agents_delegate is available: those paths bypass the Host binding and can drop the member rules. A harness member started through agents_delegate stays an external one-shot run.',
+    'Only when agents_delegate is not available, start each preset member with the subagent tool:',
     '- description: the member name exactly as listed above; it becomes that teammate label.',
     '- agent_preset: the member preset id. Like the model parameters it appears only when this deployment offers a selectable preset list; when it is missing, say in your reply which pin this deployment cannot honour instead of dropping it silently.',
     '- provider, model and reasoning_effort: the member model pin. A session that offers no subagent model selection does not show these parameters; when one is missing, say in your reply which pin this deployment cannot honour instead of dropping it silently.',
@@ -114,7 +114,12 @@ export function teamAgentsContextText(
   harnesses: readonly TeamHarnessInfo[] = [],
 ): string {
   const teams = sortTeams(view.teams).filter(team => team.members.length > 0)
-  const bound = new Set(view.teams.flatMap(team => team.members.flatMap(member => member.harness === undefined ? [] : [member.harness])))
+  const bound = new Set<string>()
+  for (const team of view.teams) {
+    for (const member of team.members) {
+      if (member.harness !== undefined) bound.add(member.harness)
+    }
+  }
   const standalone = harnesses
     .filter(info => info.enabled && !bound.has(info.id))
     .slice()
@@ -122,17 +127,22 @@ export function teamAgentsContextText(
   if (teams.length === 0 && standalone.length === 0) return ''
   const lines = [
     'Agent Teams is enabled in this session. dsh-agents provides the callable agents and harnesses below.',
-    'Call agents_delegate({ target, prompt, name?, description? }) with one exact target string and a concrete task in prompt. The Host applies the member preset, model pin and full brief itself, so do not paste the brief.',
+    'Call agents_delegate({ target, prompt, name?, description? }) with one exact target string and a concrete task in prompt. The Host applies the member preset, model pin and full brief itself, and registers each DSH teammate session for the member-brief system-prompt section, so do not paste the brief. Do not start a listed target with subagent or a per-harness tool directly.',
     '',
   ]
   if (teams.length > 0) {
+    const handleOf = createMemberTargetResolver(view.teams)
+    const harnessById = new Map<string, TeamHarnessInfo>()
+    for (const info of harnesses) {
+      if (!harnessById.has(info.id)) harnessById.set(info.id, info)
+    }
     lines.push('Squads (' + String(teams.length) + '):')
     for (const team of teams) {
       lines.push('- ' + team.name + (team.description === undefined ? '' : ' - ' + briefSummary(team.description, 200)))
       for (const member of team.members) {
-        const handle = memberTargetHandle(team, member, view)
+        const handle = handleOf(team, member)
         if (member.harness !== undefined) {
-          const info = harnesses.find(candidate => candidate.id === member.harness)
+          const info = harnessById.get(member.harness)
           const runtime = info === undefined
             ? 'harness ' + member.harness + ' (profile unavailable)'
             : 'harness ' + info.name + ' (' + info.adapterLabel + (info.enabled ? '' : ', disabled') + ')'

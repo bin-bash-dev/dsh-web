@@ -7,9 +7,51 @@ import { writeJson } from './http.ts'
 import { isLedgerDateKey } from '../core/ledger.ts'
 import type { UsageDayResponse } from '../core/types.ts'
 import type { UsageService } from './usage-service.ts'
+import { fetchUsagePartnerVisibility } from './partner.ts'
+import type { UsagePartnerVisibility } from '../core/partner.ts'
+import { checkUsageUpdate } from './update.ts'
+import type { UsageUpdateView } from '../core/update.ts'
 
 export const USAGE_API_PREFIX = '/api/dsh-usage'
 
+export function makeUsagePartnerRoute(
+  ctx: Context,
+  connection?: HostConnectionReader,
+  load: () => Promise<UsagePartnerVisibility> = fetchUsagePartnerVisibility,
+): WebRoute {
+  return {
+    kind: 'exact',
+    path: USAGE_API_PREFIX + '/partner',
+    auth: 'anonymous',
+    handler: async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+      if (!isUsageAllowed(ctx, req, connection)) {
+        writeJson(res, 403, { ok: false, error: 'forbidden: loopback-only' })
+        return
+      }
+      writeJson(res, 200, await load(), { 'cache-control': 'no-store' })
+    },
+  }
+}
+
+
+export function makeUsageUpdateRoute(
+  ctx: Context,
+  connection?: HostConnectionReader,
+  load: () => Promise<UsageUpdateView> = checkUsageUpdate,
+): WebRoute {
+  return {
+    kind: 'exact',
+    path: USAGE_API_PREFIX + '/update',
+    auth: 'anonymous',
+    handler: async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+      if (!isUsageAllowed(ctx, req, connection)) {
+        writeJson(res, 403, { ok: false, error: 'forbidden: loopback-only' })
+        return
+      }
+      writeJson(res, 200, await load(), { 'cache-control': 'no-store' })
+    },
+  }
+}
 
 export function makeUsageOverviewRoute(ctx: Context, service: UsageService, connection?: HostConnectionReader): WebRoute {
   return {

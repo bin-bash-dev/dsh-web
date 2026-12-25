@@ -4,6 +4,7 @@ import { AgentsError } from '../core/errors.ts'
 import { type ModelRoute } from '../core/model-pin.ts'
 import type { AgentsPermission, AgentsWorkspaceOption } from '../protocol.ts'
 import type { Workspace } from '@deepseek-ai/dsh-workspace/types'
+import type { DiscoveryResult } from './discovery-cache.ts'
 
 export interface PresetInfo {
   id: string
@@ -35,6 +36,24 @@ export interface MemberRunGateway {
 
 export interface WorkspaceRegistryFace {
   list(): readonly Workspace[]
+  environments?: {
+    mainDirectory(id: string): string
+  }
+}
+
+/** Rows carry Workspace.path on 0.3.0-rc.4 and defaultEnvironmentId resolved via environments.mainDirectory on newer hosts. */
+export function workspaceRowDirectory(face: WorkspaceRegistryFace | undefined, row: Workspace | undefined): string | undefined {
+  if (row === undefined) return undefined
+  if ('path' in row && typeof row.path === 'string' && row.path !== '') return row.path
+  if (face?.environments === undefined || !('defaultEnvironmentId' in row)) return undefined
+  const environmentId = row.defaultEnvironmentId
+  if (typeof environmentId !== 'string' || environmentId === '') return undefined
+  try {
+    const main = face.environments.mainDirectory(environmentId)
+    return typeof main === 'string' && main !== '' ? main : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /** Missing, failing, or unusable registries are absent, never empty. */
@@ -50,10 +69,11 @@ export function listOfferedWorkspaces(face: WorkspaceRegistryFace | undefined): 
   for (const row of rows) {
     const id = String(row.id)
     if (id === '') continue
+    const directory = workspaceRowDirectory(face, row)
     offered.push({
       id,
       title: typeof row.title === 'string' && row.title !== '' ? row.title : id,
-      ...(typeof row.path === 'string' && row.path !== '' ? { path: row.path } : {}),
+      ...(directory === undefined ? {} : { path: directory }),
     })
   }
   return offered.length === 0 ? undefined : offered
@@ -191,15 +211,14 @@ export async function resolvePinnedPreset(
   return found.id
 }
 
-/** Omit unusable presets so a pinned Lead cannot fail later. */
-export async function listOfferedPresets(gateway: Pick<MemberRunGateway, 'listPresets'>): Promise<readonly string[] | undefined> {
+export async function loadOfferedPresets(gateway: Pick<MemberRunGateway, 'listPresets'>): Promise<DiscoveryResult<readonly string[] | undefined>> {
   let presets: readonly PresetInfo[] | undefined
   try {
     presets = await gateway.listPresets()
   } catch {
-    return undefined
+    return { ok: false }
   }
-  if (presets === undefined) return undefined
+  if (presets === undefined) return { ok: true, value: undefined }
   const offered = presets.filter(preset => preset.broken === undefined).map(preset => preset.id)
-  return offered.length === 0 ? undefined : offered
+  return { ok: true, value: offered.length === 0 ? undefined : offered }
 }

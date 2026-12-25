@@ -284,7 +284,11 @@ export const SSH_API = {
   projectsMirrorNew: SSH_API_BASE + '/projects/mirror/new',
   projectsMirrorPrompt: SSH_API_BASE + '/projects/mirror/prompt',
   projectsMirrorCancel: SSH_API_BASE + '/projects/mirror/cancel',
+  projectsMirrorModel: SSH_API_BASE + '/projects/mirror/model',
   projectsSessionAction: SSH_API_BASE + '/projects/session-action',
+  projectsHarnessCatalog: SSH_API_BASE + '/projects/harness/catalog',
+  projectsHarnessOptions: SSH_API_BASE + '/projects/harness/options',
+  projectsHarnessLaunch: SSH_API_BASE + '/projects/harness/launch',
 } as const
 
 
@@ -433,6 +437,8 @@ export interface RemoteSessionActionResponse {
   result: RemoteSessionActionResult
   mirrors?: string[]
   mirrorTargets?: MirrorTargetSummary[]
+  mirrorParents?: Record<string, string>
+  mirrorModes?: Record<string, string>
 }
 
 export interface RemoteModelOption {
@@ -449,6 +455,74 @@ export interface RemoteModelSelection {
   model: string
   reasoningEffort?: string
 }
+
+export type RemoteHarnessPermissionMode = 'auto' | 'manual'
+
+export type RemoteHarnessSource =
+  | { kind: 'adapter'; adapter: string }
+  | { kind: 'profile'; profileId: string }
+
+export interface RemoteHarnessAdapterOption {
+  id: string
+  label: string
+  defaultCommand: string
+  protocol: string
+}
+
+export interface RemoteHarnessProfileOption {
+  id: string
+  name: string
+  adapter: string
+  adapterLabel: string
+  model?: string
+  reasoningEffort?: string
+  permissions?: RemoteHarnessPermissionMode
+}
+
+export interface RemoteHarnessCatalog {
+  available: boolean
+  adapters: RemoteHarnessAdapterOption[]
+  profiles: RemoteHarnessProfileOption[]
+}
+
+export interface RemoteHarnessOptionItem {
+  value: string
+  label: string
+  description?: string
+  efforts?: string[]
+}
+
+export interface RemoteHarnessOptionSet {
+  models: RemoteHarnessOptionItem[]
+  efforts: string[]
+  modes: RemoteHarnessOptionItem[]
+  currentModel?: string
+  currentEffort?: string
+  currentMode?: string
+  warnings?: string[]
+}
+
+export interface RemoteHarnessTargetParams {
+  alias: string
+  cwd: string
+  source: RemoteHarnessSource
+  model?: string
+  reasoningEffort?: string
+  permissions?: RemoteHarnessPermissionMode
+  sessionMode?: string
+}
+
+export interface RemoteHarnessOptionsParams extends RemoteHarnessTargetParams {
+  refresh?: boolean
+}
+
+export interface RemoteHarnessLaunchParams extends RemoteHarnessTargetParams {
+  firstMessage: string
+  requestId?: string
+}
+
+export const HARNESS_REMOTE_LABEL_MAX_LENGTH = 200
+export const HARNESS_REMOTE_OPTIONS_MAX_ITEMS = 200
 
 export interface RemoteAgentPresetOption {
   id: string
@@ -497,6 +571,7 @@ export const REMOTE_PROMPT_IMAGE_MAX_TOTAL_BYTES = 30 * 1024 * 1024
 /** Stored image receipt returned by the Host before a prompt references it. */
 export interface RemotePromptImageUploadReceipt {
   id: string
+  attachmentId?: string
   mediaType: RemotePromptImageMediaType
   bytes: number
   name?: string
@@ -686,10 +761,17 @@ export interface RemoteSessionTransportMeta {
   durationMs: number
 }
 
+export interface RemoteWorkingDirectoryHost {
+  id: string
+  cwd: string
+}
+
 export interface RemoteSessionPage {
   alias: string
   sessionId: string
   cwd?: string
+  workingDirectory?: string | null
+  workingDirectoryHost?: RemoteWorkingDirectoryHost | null
   title?: string
   fileVersion?: string
   unchanged: boolean

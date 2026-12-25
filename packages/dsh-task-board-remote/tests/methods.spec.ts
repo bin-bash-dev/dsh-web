@@ -28,7 +28,7 @@ describe('board.snapshot', () => {
     const snapshot = board.snapshot()
     expect(answer).toEqual({
       ok: true,
-      r: { mode: 'reset', token: '', snapshot, revision: snapshot.revision, tasks: snapshot.tasks },
+      r: { mode: 'reset', token: '', snapshot, revision: snapshot.revision },
     })
   })
 
@@ -64,6 +64,61 @@ describe('board.snapshot', () => {
     expect(answer.ok === false && answer.code).toBe('board-unavailable')
     expect(answer.ok === false && answer.msg.startsWith('the task board answered ')).toBe(true)
     expect(answer.ok === false && answer.msg.includes(String(MAX_RESPONSE_BYTES))).toBe(true)
+  })
+
+  it('user with delta support receives a reset once, without a second copy under snapshot', async () => {
+    // Given a board and a connection that declares delta support
+    const board = new FakeBoard()
+    const call: BoardCall = {
+      connectionId: 'c1',
+      declares: capability => capability === 'delta.v1',
+      deltas: {
+        window: () => ({ answer: rows => ({ mode: 'reset', token: '', rows }) }),
+        drop: () => {},
+      },
+    }
+    // When the phone asks for a board snapshot
+    const answer = await methodsOf(() => board)[METHOD_BOARD_SNAPSHOT]({}, call) as { ok: true; r: Record<string, unknown> }
+    // Then the reset payload carries tasks once without a duplicate snapshot field
+    expect(answer.ok).toBe(true)
+    expect(answer.r.tasks).toEqual(board.tasks)
+    expect('snapshot' in answer.r).toBe(false)
+    expect(answer.r.revision).toBe(board.revision)
+  })
+
+  it('user receives the board when cached remote issue bodies make the raw snapshot exceed the frame cap', async () => {
+    // Given a board whose cached GitHub issue bodies push the raw snapshot past the frame cap
+    const board = new FakeBoard()
+    const big = '正文'.repeat(3_000_000)
+    board.tasks = [{
+      id: 't-1', title: 'Plan the trip', description: 'short', status: 'done',
+      integrations: { github: { issueNumber: 12, remoteBody: big, remoteState: 'open' }, 'task-board-team': { issueId: 'i-1' } },
+    }]
+    const call: BoardCall = { connectionId: 'c1', declares: c => c === 'delta.v1', deltas: { window: () => ({ answer: rows => ({ mode: 'reset', token: '', rows }) }) } }
+    // When a delta-capable client asks for a snapshot
+    const answer = await methodsOf(() => board)[METHOD_BOARD_SNAPSHOT]({}, call) as { ok: true; r: { tasks: Record<string, Record<string, Record<string, unknown>>>[] } }
+    // Then the answer keeps other task fields without cached remote bodies and leaves the board unchanged
+    expect(answer.ok).toBe(true)
+    const row = answer.r.tasks[0]!
+    expect(row.description).toBe('short')
+    const integrations = row.integrations as Record<string, Record<string, unknown>>
+    expect(integrations.github?.issueNumber).toBe(12)
+    expect('remoteBody' in (integrations.github ?? {})).toBe(false)
+    expect(integrations['task-board-team']).toEqual({ issueId: 'i-1' })
+    expect((board.tasks[0]!.integrations as { github?: { remoteBody?: string } }).github?.remoteBody).toBe(big)
+  })
+
+  it('user applying an action also gets the bounded task view without the cached remote body', async () => {
+    // Given a board whose task integration caches a remote issue body
+    const board = new FakeBoard()
+    board.tasks = [{ id: 't-1', title: 'Plan', integrations: { github: { remoteBody: 'big body' } } }]
+    const payload = { requestId: 'req-1', action: { kind: 'move', taskId: 't-1' } }
+    // When a client without delta support applies a board action and receives a snapshot
+    const answer = await methodsOf(() => board)[METHOD_BOARD_APPLY](payload, CALL) as { ok: true; r: { snapshot: { tasks: Record<string, Record<string, Record<string, unknown>>>[] } } }
+    // Then the returned snapshot omits the cached remote body
+    expect(answer.ok).toBe(true)
+    const github = answer.r.snapshot.tasks[0]?.integrations?.github ?? {}
+    expect('remoteBody' in github).toBe(false)
   })
 })
 

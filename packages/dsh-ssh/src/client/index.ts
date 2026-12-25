@@ -25,6 +25,7 @@ import { registerSshPanel } from './native-panel.tsx'
 import { registerSshSessionActivity } from './session-activity.tsx'
 import { RemoteProjectsController, SSH_REMOTE_SESSION_PANEL_ID } from './remote-projects/controller.ts'
 import { installMirrorPromptInterception } from './remote-projects/mirror-prompt.ts'
+import { installMirrorRoutingInterception } from './remote-projects/mirror-routing.ts'
 import { installMirrorSessionActions } from './remote-projects/mirror-session-actions.ts'
 import { registerRemoteProjectsSurfaces } from './remote-projects/register.tsx'
 import type { LocalDeviceNamePreference } from './remote-projects/sidebar-session-meta.ts'
@@ -127,6 +128,16 @@ export function apply(ctx: ClientContext): void {
       if (typeof workspace?.openSession !== 'function') throw new Error('uiWorkspace is unavailable')
       workspace.openSession(sessionId)
     },
+    ensureSessionListed: async (sessionId) => {
+      const sessions = (ctx as unknown as { get?(name: string): unknown }).get?.('sessions') as {
+        list?: { getSnapshot?: () => { byId?: Record<string, unknown> } }
+        refresh?: () => Promise<unknown>
+      } | undefined
+      try {
+        if (sessions?.list?.getSnapshot?.().byId?.[sessionId] !== undefined) return
+        await sessions?.refresh?.()
+      } catch { /* openNativeSession still runs */ }
+    },
   })
   ctx.effect(() => () => { remoteProjects.dispose() }, 'dsh-ssh: remote projects controller')
   // Re-apply a live font change to open terminals without reconnecting.
@@ -159,6 +170,7 @@ export function apply(ctx: ClientContext): void {
     disposers.push(registerSshSessionActivity(ctx, controller))
     disposers.push(registerRemoteProjectsSurfaces(ctx, remoteProjects, api, { showLocalDeviceName, sessionRowMeta }))
     disposers.push(installMirrorPromptInterception(ctx, remoteProjects, api))
+    disposers.push(installMirrorRoutingInterception(ctx, remoteProjects, api))
     disposers.push(installMirrorSessionActions(ctx, remoteProjects))
     // Reconcile shell panel selection so the controller follows another panel row.
     const layoutFace = (ctx as unknown as { get?(name: string): unknown }).get?.('layout') as { panelInfo?: { subscribe(listener: () => void): () => void; getSnapshot(): { activePanelId: unknown } } } | undefined

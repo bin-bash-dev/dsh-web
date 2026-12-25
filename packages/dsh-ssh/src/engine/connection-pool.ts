@@ -40,7 +40,7 @@ export const DEFAULTS: Required<EngineOptions> = {
   maxOutputBytes: 2 * 1024 * 1024,
   defaultExecTimeoutMs: 60_000,
   defaultMaxWorkers: 8,
-  sftpConcurrency: 8,
+  sftpConcurrency: 64,
 }
 
 
@@ -212,6 +212,7 @@ export function connectClient(config: ConnectConfig, onKeyboardInteractive?: Key
     client.on('error', fail)
     try {
       client.connect(config)
+      if (typeof client.setNoDelay === 'function') client.setNoDelay(true)
     } catch (error) {
       fail(error)
     }
@@ -290,6 +291,7 @@ export function parseJumpSpec(spec: string): { host: string; port?: number; user
   if (user !== undefined && /\s/.test(user)) return undefined
   let port: number | undefined
   if (portText !== undefined) {
+    if (!/^\d+$/.test(portText)) return undefined
     port = Number(portText)
     if (!Number.isInteger(port) || port < 1 || port > 65535) return undefined
   }

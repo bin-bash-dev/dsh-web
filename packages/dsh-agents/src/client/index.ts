@@ -10,6 +10,8 @@ import { createAgentsTransport } from './host-api.ts'
 import { AGENTS_LOCALE_NAMESPACE, registerAgentLocales } from './locales.ts'
 import type { AgentsKey, LocaleRegistrar } from './locales.ts'
 import { registerAgentsPanel } from './panel.tsx'
+import { registerTeamLive } from './team-live.tsx'
+import { createAutoOpenTeamLiveController } from './auto-open-team-live.ts'
 import { createSquadRunMirror, observeAgentsTransport, registerAgentsSessionActivity } from './session-activity.tsx'
 import { createHarnessStateMirror, createHarnessToolViewRegistry } from './harness-tool-views.ts'
 import { installPluginCard } from './plugin-card-seat.ts'
@@ -82,7 +84,27 @@ export function apply(ctx: ClientContext): void {
   })
   const faces = createSessionFaces()
   bridgeSessionFaces(ctx, faces)
+  let settingsForm: ConfigForm<AgentsSettings> | undefined
+  try {
+    settingsForm = bindSettingsForm(ctx)
+  } catch {
+    settingsForm = undefined
+  }
   ctx.effect(() => registerAgentsPanel(ctx, transport, faces), 'dsh-agents: sidebar row and page')
+  ctx.inject(['sidebarRightTabs'], (inner) => {
+    inner.effect(() => registerTeamLive(inner, transport, faces), 'dsh-agents: live squad right sidebar')
+    inner.inject(['sidebarRight', 'sessions'], (scope) => {
+      scope.effect(() => {
+        const controller = createAutoOpenTeamLiveController({
+          sidebarRight: scope.get('sidebarRight'),
+          sessions: scope.get('sessions'),
+          uiSession: optionalService(scope, 'uiSession'),
+          settingsForm,
+        })
+        return controller.start()
+      }, 'dsh-agents: auto-open team live on subagent run')
+    })
+  })
   try {
     const disposeMention = bridgeAgentMention(ctx, transport, faces, mentionCache, mirrorBridge)
     ctx.effect(() => disposeMention, 'dsh-agents: @ agent mention')
@@ -99,7 +121,8 @@ export function apply(ctx: ClientContext): void {
   try {
     const disposePromptBridge = installNativeMirrorPromptBridge(ctx, mirrorBridge, transport, () => optionalService(ctx, 'sessions'), targetStore, () => faces.getSnapshot().openSession)
     ctx.effect(() => disposePromptBridge, 'dsh-agents: native mirror prompt bridge')
-  } catch {
+  } catch (error) {
+    console.error('[dsh-agents] native mirror prompt bridge failed to install', error)
   }
   try {
     const disposeDisplayBridge = installMirrorDisplayBridge(ctx, mirrorBridge)
@@ -122,17 +145,20 @@ export function apply(ctx: ClientContext): void {
   }
   void transport.state().catch(() => undefined)
 
-  try {
-    const settingsCard = new AgentsSettingsCardController(bindSettingsForm(ctx))
-    installPluginCard(ctx as unknown as PluginCardContext, {
-      bundle: '@linxin666/dsh-agents',
-      id: SETTINGS_NAMESPACE,
-      order: 130,
-      locale: AGENTS_LOCALE_NAMESPACE,
-      inject: () => settingsCard.inject(),
-      component: AgentsSettingsCard,
-    })
-    ctx.effect(() => () => { settingsCard.dispose() }, 'dsh-agents: settings card')
-  } catch {
+  const form = settingsForm
+  if (form !== undefined) {
+    try {
+      const settingsCard = new AgentsSettingsCardController(form)
+      installPluginCard(ctx as unknown as PluginCardContext, {
+        bundle: '@linxin666/dsh-agents',
+        id: SETTINGS_NAMESPACE,
+        order: 130,
+        locale: AGENTS_LOCALE_NAMESPACE,
+        inject: () => settingsCard.inject(),
+        component: AgentsSettingsCard,
+      })
+      ctx.effect(() => () => { settingsCard.dispose() }, 'dsh-agents: settings card')
+    } catch {
+    }
   }
 }

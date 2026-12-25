@@ -11,6 +11,7 @@ import type {
 import { HarnessSessionManager, type HarnessSessionManagerOptions } from '../src/host/harness-session.ts'
 import type { HarnessSessionTransport } from '../src/host/harness-session-transport.ts'
 import type { HarnessPermissionView, HarnessProfile, HarnessProtocolKind, HarnessToolView } from '../src/protocol.ts'
+import { createPrng } from '../../../shared/testing/pbt.ts'
 
 class FakeStdio implements HarnessStdio {
   written = ''
@@ -198,6 +199,101 @@ const allowViews: HarnessPermissionView = {
 }
 
 describe('harness session manager lifecycle', () => {
+  it('operator starting arbitrary session sequences keeps every slot until the public live cap is reached', async () => {
+    // Given deterministic session caps and sequence lengths around the former admission-accounting boundary
+    const rng = createPrng(0x51a7c0de)
+    for (let sample = 0; sample < 40; sample += 1) {
+      const maxSessions = rng.int(2, 16)
+      const total = maxSessions + rng.int(1, 24)
+      const fixture = makeFixture({ maxSessions })
+      try {
+        // When sequential public starts complete and evict through the manager without hitting the concurrent-start refusal
+        for (let started = 1; started <= total; started += 1) {
+          await fixture.manager.start(fixture.profile, fixture.adapter)
+          // Then the public roster retains exactly the live cap rather than leaking phantom starting reservations
+          expect(fixture.manager.live({})).toHaveLength(Math.min(started, maxSessions))
+          expect(fixture.manager.live({}).filter(session => session.status !== 'closed' && session.status !== 'failed')).toHaveLength(Math.min(started, maxSessions))
+        }
+      } finally {
+        fixture.manager.dispose()
+      }
+    }
+  })
+
+  it('operator polling serialized live views sees fresh exact output across arbitrary session event sequences', async () => {
+    // Given two real sessions with deterministic interleaved deltas, messages, tools, statuses and filtered queries
+    const fixture = makeFixture({ profile: { permissions: 'manual' } })
+    const first = await fixture.manager.start(fixture.profile, fixture.adapter, { parentSessionId: 'root', callId: 'call-1' })
+    const second = await fixture.manager.start({ ...fixture.profile, id: 'fake-2' }, fixture.adapter, { parentSessionId: 'root', runId: 'run-2' })
+    const queries = [{}, { id: first.id }, { id: second.id }, { parentSessionId: 'root' }, { runId: 'run-2' }, { profileId: 'fake-2' }]
+    const expectExactLiveJson = (): void => {
+      for (const query of queries) expect(fixture.manager.liveJson(query)).toBe(JSON.stringify({ sessions: fixture.manager.live(query) }))
+    }
+    const rng = createPrng(0x51e11e)
+    try {
+      // When protocol events mutate both stable and previously cached transcript entries
+      for (let step = 0; step < 160; step += 1) {
+        const driver = fixture.drivers[rng.int(0, 1)]!
+        if (rng.bool(0.35)) driver.delta('assistant', 'delta-' + String(step))
+        else if (rng.bool(0.25)) driver.message('assistant', 'message-' + String(step))
+        else if (rng.bool(0.5)) driver.tool({ id: 'tool-' + String(step % 7), title: 'Tool ' + String(step), status: step % 2 === 0 ? 'in_progress' : 'completed' })
+        else driver.status('status-' + String(step))
+        // Then every cached or rebuilt serialized response exactly equals the unchanged public live projection
+        expectExactLiveJson()
+      }
+      await fixture.manager.close(first.id)
+      expectExactLiveJson()
+      const cached = fixture.manager.liveJson({})
+      const external = fixture.manager.live({})
+      expect(external[0]?.transcript.length).toBeGreaterThan(0)
+      external[0]!.transcript[0]!.text = 'external mutation must not enter the cache'
+      expect(fixture.manager.liveJson({})).toBe(cached)
+    } finally {
+      fixture.manager.dispose()
+    }
+  })
+
+  it('operator session admission matches an exhaustive bounded start-close reference model', async () => {
+    // Given every four-operation sequence over start, close-oldest and close-newest at capacities two and three
+    let checked = 0
+    for (const maxSessions of [2, 3]) {
+      for (let code = 0; code < 3 ** 4; code += 1) {
+        const fixture = makeFixture({ maxSessions })
+        let expectedActive = 0
+        let digits = code
+        try {
+          // When the real public manager executes one complete bounded operation sequence
+          for (let index = 0; index < 4; index += 1) {
+            const operation = digits % 3
+            digits = Math.floor(digits / 3)
+            if (operation === 0) {
+              await fixture.manager.start(fixture.profile, fixture.adapter)
+              if (expectedActive === maxSessions) expectedActive -= 1
+              expectedActive += 1
+            } else {
+              const active = fixture.manager.live({})
+                .filter(session => session.status !== 'closed' && session.status !== 'failed')
+                .sort((left, right) => left.updatedAt - right.updatedAt)
+              const target = operation === 1 ? active[0] : active.at(-1)
+              if (target !== undefined) {
+                await fixture.manager.close(target.id)
+                expectedActive -= 1
+              }
+            }
+            const actual = fixture.manager.live({}).filter(session => session.status !== 'closed' && session.status !== 'failed')
+            expect(actual).toHaveLength(expectedActive)
+            expect(actual.every(session => session.status === 'idle')).toBe(true)
+          }
+          checked += 1
+        } finally {
+          fixture.manager.dispose()
+        }
+      }
+    }
+    // Then all 162 finite-state traces satisfy the reference admission and eviction semantics
+    expect(checked).toBe(162)
+  })
+
   it('operator snapshot and change listeners expose open transcript seqs and entry turns during real session turns', async () => {
     // Given a started persistent session and a recorded change listener
     const fixture = makeFixture()

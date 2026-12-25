@@ -4,7 +4,7 @@
  * live interactive remote turns over the shared SshEngine connection pool.
  */
 
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import type { SshEngine } from '../engine.ts'
 import type {
   RemoteDeviceConfig,
@@ -89,9 +89,10 @@ import {
   DEFAULT_MAX_TEXT_CHARS,
   DEFAULT_MAX_TOOL_CHARS,
   parseHeadlessEventLine,
-  parseSessionJsonl,
+  createSessionJsonlProjector,
   sliceSessionPage,
   type ParsedSessionLog,
+  type SessionJsonlProjector,
 } from './session-parser.ts'
 
 export interface RemoteProjectsManagerOptions {
@@ -111,7 +112,7 @@ export interface RemoteProjectsManagerOptions {
   now?: () => number
 }
 
-const MAX_REMOTE_IMAGE_BYTES = 12 * 1024 * 1024
+const MAX_REMOTE_IMAGE_BYTES = REMOTE_PROMPT_IMAGE_MAX_BYTES
 const MAX_IMAGE_LRU_BYTES = 24 * 1024 * 1024
 const MAX_IMAGE_LRU_ENTRIES = 64
 const PROMPT_IMAGE_TTL_MS = 10 * 60 * 1000
@@ -189,6 +190,7 @@ interface CachedParsedSession {
   key: string
   fileVersion: string
   parsed: ParsedSessionLog
+  projector?: SessionJsonlProjector
   approxBytes: number
   touchedAt: number
 }
@@ -208,7 +210,15 @@ interface WatchEntry {
   timer?: ReturnType<typeof setTimeout>
   inFlight: boolean
   disposed: boolean
+  controller: AbortController
   send: (frame: RemoteProjectsServerFrame) => void
+}
+
+interface InFlightSessionEntry {
+  task: Promise<RemoteSessionPage>
+  controller: AbortController
+  consumers: number
+  settled: boolean
 }
 
 const PERMANENT_WATCH_ERROR_RE = /remote session not found|unknown ssh host/i
@@ -321,7 +331,7 @@ export class RemoteProjectsManager {
   private readonly snapshots = new Map<string, RemoteDeviceSnapshot>()
   private readonly backoff = new Map<string, BackoffState>()
   private readonly inFlightSync = new Map<string, Promise<RemoteDeviceSnapshot>>()
-  private readonly inFlightSession = new Map<string, Promise<RemoteSessionPage>>()
+  private readonly inFlightSession = new Map<string, InFlightSessionEntry>()
   private readonly parsedLru = new Map<string, CachedParsedSession>()
   private parsedLruBytes = 0
   private readonly watches = new Map<string, WatchEntry>()
@@ -330,6 +340,7 @@ export class RemoteProjectsManager {
   private readonly readingInflight = new Map<string, Promise<Map<string, RemoteSessionReading> | undefined>>()
   private readonly detachedRunsCache = new Map<string, { sessionIds: Set<string>; runIds: Set<string>; at: number }>()
   private readonly detachedRunsInFlight = new Map<string, Promise<boolean>>()
+  private readonly hostTurnRunningByAlias = new Map<string, Map<string, boolean>>()
   private readonly projectFilesCache = new Map<string, { fetchedAt: number; files: RemoteProjectFileMatch[]; truncated: boolean }>()
   private readonly imageLru = new Map<string, { fetchedAt: number; payload: RemoteImagePayload }>()
   private imageLruBytes = 0
@@ -408,12 +419,14 @@ export class RemoteProjectsManager {
   invalidateAlias(alias: string): void {
     this.snapshots.delete(alias)
     this.detachedRunsCache.delete(alias)
+    this.hostTurnRunningByAlias.delete(alias)
     this.backoff.delete(alias)
     this.inFlightSync.delete(alias)
     this.readingByAlias.delete(alias)
     this.readingInflight.delete(alias)
     for (const key of [...this.inFlightSession.keys()]) {
       if (key.startsWith(`${alias}\0`)) {
+        this.inFlightSession.get(key)?.controller.abort()
         this.inFlightSession.delete(key)
       }
     }
@@ -623,6 +636,24 @@ export class RemoteProjectsManager {
       pinnedProjects: cfg.pinnedProjects,
       maxSessionsPerProject: 60,
     }
+    const probeLiveness = async (
+      projects: ReadonlyArray<{ sessions: readonly RemoteSessionSummary[] }>,
+      ungroupedSessions: readonly RemoteSessionSummary[],
+      hostTurnAlive: boolean,
+    ): Promise<boolean> => {
+      const openIds = new Set<string>()
+      for (const project of projects) {
+        for (const session of project.sessions) if (session.running) openIds.add(session.id)
+      }
+      for (const session of ungroupedSessions) if (session.running) openIds.add(session.id)
+      if (openIds.size === 0) return true
+      if (!hostTurnAlive) return this.refreshDetachedRuns(host.alias)
+      const [hostOk, detachedOk] = await Promise.all([
+        this.refreshHostTurnRuns(host.alias, [...openIds]),
+        this.refreshDetachedRuns(host.alias),
+      ])
+      return hostOk && detachedOk
+    }
 
     try {
       let payload: RemoteIndexProbeOutput | undefined
@@ -685,33 +716,26 @@ export class RemoteProjectsManager {
           ...(payload.hostTurnAvailable !== undefined ? { hostTurnAvailable: payload.hostTurnAvailable } : {}),
           ...(payload.hostTurnPresetsAvailable !== undefined ? { hostTurnPresetsAvailable: payload.hostTurnPresetsAvailable } : {}),
         }
-        if (refreshed.hostTurnAvailable === false) {
-          const hasOpen = refreshed.projects.some(p => p.sessions.some(s => s.running))
-            || refreshed.ungroupedSessions.some(s => s.running)
-          const probeOk = hasOpen ? await this.refreshDetachedRuns(host.alias) : true
-          const reconcileCached = (session: RemoteSessionSummary): RemoteSessionSummary => {
-            if (!probeOk) return session
-            return this.resolveSessionRunning(host.alias, session.id, session.running, false) ? session : { ...session, running: false }
-          }
-          const nextProjects = refreshed.projects.map(project => ({
-            ...project,
-            sessions: project.sessions.map(reconcileCached),
-          }))
-          const nextUngrouped = refreshed.ungroupedSessions.map(reconcileCached)
-          const reconciled = { ...refreshed, projects: nextProjects, ungroupedSessions: nextUngrouped }
-          this.snapshots.set(host.alias, reconciled)
-          return reconciled
+        const hostTurnAlive = refreshed.hostTurnAvailable === true
+        const probeOk = await probeLiveness(refreshed.projects, refreshed.ungroupedSessions, hostTurnAlive)
+        const reconcileCached = (session: RemoteSessionSummary): RemoteSessionSummary => {
+          if (session.running && !probeOk && !this.isLocalTurnActive(host.alias, session.id)) return session
+          return this.resolveSessionRunning(host.alias, session.id, session.running, hostTurnAlive) ? session : { ...session, running: false }
         }
-        this.snapshots.set(host.alias, refreshed)
-        return refreshed
+        const nextProjects = refreshed.projects.map(project => ({
+          ...project,
+          sessions: project.sessions.map(reconcileCached),
+        }))
+        const nextUngrouped = refreshed.ungroupedSessions.map(reconcileCached)
+        const reconciled = { ...refreshed, projects: nextProjects, ungroupedSessions: nextUngrouped }
+        this.snapshots.set(host.alias, reconciled)
+        return reconciled
       }
 
       const hostTurnAlive = payload.hostTurnAvailable === true
-      const hasOpenSession = (payload.projects ?? []).some(p => p.sessions.some(s => s.running))
-        || (payload.ungroupedSessions ?? []).some(s => s.running)
-      const probeOk = !hostTurnAlive && hasOpenSession ? await this.refreshDetachedRuns(host.alias) : true
+      const probeOk = await probeLiveness(payload.projects ?? [], payload.ungroupedSessions ?? [], hostTurnAlive)
       const reconcileSession = (session: RemoteSessionSummary): RemoteSessionSummary => {
-        if (session.running && !hostTurnAlive && !probeOk && !this.isLocalTurnActive(host.alias, session.id)) return session
+        if (session.running && !probeOk && !this.isLocalTurnActive(host.alias, session.id)) return session
         return this.resolveSessionRunning(host.alias, session.id, session.running, hostTurnAlive)
           ? session
           : { ...session, running: false }
@@ -890,7 +914,7 @@ export class RemoteProjectsManager {
     return entry
   }
 
-  private putLru(alias: string, sessionId: string, fileVersion: string, parsed: ParsedSessionLog, approxBytes: number): void {
+  private putLru(alias: string, sessionId: string, fileVersion: string, parsed: ParsedSessionLog, approxBytes: number, projector?: SessionJsonlProjector): void {
     const key = this.lruKey(alias, sessionId)
     const prev = this.parsedLru.get(key)
     if (prev !== undefined) {
@@ -905,7 +929,7 @@ export class RemoteProjectsManager {
       this.parsedLru.delete(oldestKey)
       if (oldest !== undefined) this.parsedLruBytes -= oldest.approxBytes
     }
-    this.parsedLru.set(key, { key, fileVersion, parsed, approxBytes, touchedAt: this.now() })
+    this.parsedLru.set(key, { key, fileVersion, parsed, approxBytes, touchedAt: this.now(), ...(projector !== undefined ? { projector } : {}) })
     this.parsedLruBytes += approxBytes
   }
 
@@ -922,6 +946,7 @@ export class RemoteProjectsManager {
     beforeSeq?: number
     afterSeq?: number
     previousFileVersion?: string
+    previousRunning?: boolean
     signal?: AbortSignal
   }): Promise<RemoteSessionPage> {
     const alias = options.alias.trim()
@@ -943,7 +968,7 @@ export class RemoteProjectsManager {
       limit,
     ].join('\0')
     const existing = this.inFlightSession.get(dedupeKey)
-    if (existing !== undefined) return raceAbort(existing, options.signal)
+    if (existing !== undefined) return this.consumeSessionTask(existing, options.signal)
 
     // Serve earlier-page pagination directly from local LRU cache when we already have this version.
     if (options.beforeSeq !== undefined && options.previousFileVersion !== undefined) {
@@ -960,18 +985,63 @@ export class RemoteProjectsManager {
       }
     }
 
+    const controller = new AbortController()
     const task = this.executeSessionRead(alias, sessionId, {
       filePath: options.filePath ?? this.findKnownSessionFilePath(alias, sessionId),
       limit,
       beforeSeq: options.beforeSeq,
       afterSeq: options.afterSeq,
       previousFileVersion: options.previousFileVersion,
-    }).then(page => this.reconcilePageRunningAsync(page)).finally(() => {
-      this.inFlightSession.delete(dedupeKey)
-    })
+      previousRunning: options.previousRunning,
+      signal: controller.signal,
+    }).then(page => controller.signal.aborted ? page : this.reconcilePageRunningAsync(page))
 
-    this.inFlightSession.set(dedupeKey, task)
-    return raceAbort(task, options.signal)
+    const entry: InFlightSessionEntry = { task, controller, consumers: 0, settled: false }
+    this.inFlightSession.set(dedupeKey, entry)
+    void entry.task.then(
+      () => { entry.settled = true },
+      () => { entry.settled = true },
+    ).finally(() => {
+      if (this.inFlightSession.get(dedupeKey) === entry) this.inFlightSession.delete(dedupeKey)
+    })
+    return this.consumeSessionTask(entry, options.signal)
+  }
+
+  private consumeSessionTask(entry: InFlightSessionEntry, signal?: AbortSignal): Promise<RemoteSessionPage> {
+    if (signal?.aborted) return Promise.reject(new Error('operation aborted'))
+    entry.consumers += 1
+    let released = false
+    const release = (): void => {
+      if (released) return
+      released = true
+      entry.consumers -= 1
+      if (!entry.settled && entry.consumers === 0) entry.controller.abort()
+    }
+    if (signal === undefined) {
+      return entry.task.then(
+        (value) => { release(); return value },
+        (error: unknown) => { release(); throw error },
+      )
+    }
+    return new Promise<RemoteSessionPage>((resolve, reject) => {
+      const onAbort = (): void => {
+        release()
+        reject(new Error('operation aborted'))
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      entry.task.then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort)
+          release()
+          resolve(value)
+        },
+        (error: unknown) => {
+          signal.removeEventListener('abort', onAbort)
+          release()
+          reject(error)
+        },
+      )
+    })
   }
 
   private async executeSessionRead(
@@ -983,6 +1053,7 @@ export class RemoteProjectsManager {
       beforeSeq?: number
       afterSeq?: number
       previousFileVersion?: string
+      previousRunning?: boolean
       signal?: AbortSignal
     },
   ): Promise<RemoteSessionPage> {
@@ -1044,7 +1115,9 @@ export class RemoteProjectsManager {
     }
 
     if (payload.unchanged) {
-      return {
+      const cachedRunning = this.getLru(alias, sessionId)?.parsed.running
+      const baseRunning = options.previousRunning ?? cachedRunning ?? false
+      const page: RemoteSessionPage = {
         alias,
         sessionId,
         fileVersion: payload.fileVersion ?? options.previousFileVersion,
@@ -1054,7 +1127,7 @@ export class RemoteProjectsManager {
         latestSeq: options.afterSeq ?? null,
         hasMoreBefore: false,
         totalItems: 0,
-        running: this.getLru(alias, sessionId)?.parsed.running ?? false,
+        running: baseRunning,
         transport: {
           mode: 'unchanged',
           compressed,
@@ -1062,17 +1135,23 @@ export class RemoteProjectsManager {
           durationMs,
         },
       }
+      if (baseRunning && !this.isLocalTurnActive(alias, sessionId) && this.snapshots.get(alias)?.hostTurnAvailable === false) {
+        await this.refreshDetachedRuns(alias).catch(() => false)
+      }
+      return this.reconcilePageRunning(page)
     }
 
     if (payload.mode === 'raw-zstd' && typeof payload.rawBase64 === 'string') {
       const rawBuf = Buffer.from(payload.rawBase64, 'base64')
       const text = decompressSessionBytes(rawBuf)
-      const parsed = parseSessionJsonl(text, {
+      const prevProjector = this.getLru(alias, sessionId)?.projector
+      const projector = prevProjector ?? createSessionJsonlProjector({
         maxToolChars: DEFAULT_MAX_TOOL_CHARS,
         maxTextChars: DEFAULT_MAX_TEXT_CHARS,
       })
+      const parsed = projector.parse(text)
       const fileVersion = payload.fileVersion ?? `${this.now()}:${rawBuf.length}`
-      this.putLru(alias, sessionId, fileVersion, parsed, Buffer.byteLength(text, 'utf8'))
+      this.putLru(alias, sessionId, fileVersion, parsed, Buffer.byteLength(text, 'utf8'), projector)
       return sliceSessionPage(parsed, {
         alias,
         sessionId,
@@ -1093,6 +1172,8 @@ export class RemoteProjectsManager {
       alias,
       sessionId,
       cwd: payload.cwd,
+      ...(payload.workingDirectory !== undefined ? { workingDirectory: payload.workingDirectory } : {}),
+      ...(payload.workingDirectoryHost !== undefined ? { workingDirectoryHost: payload.workingDirectoryHost } : {}),
       title: payload.title,
       fileVersion: payload.fileVersion,
       unchanged: false,
@@ -1654,6 +1735,7 @@ export class RemoteProjectsManager {
       consecutiveErrors: 0,
       inFlight: false,
       disposed: false,
+      controller: new AbortController(),
       send,
     }
     this.watches.set(watchKey, entry)
@@ -1666,21 +1748,29 @@ export class RemoteProjectsManager {
         limit: params.limit,
         afterSeq: params.afterSeq,
         previousFileVersion: params.fileVersion,
+        previousRunning: entry.running,
+        signal: entry.controller.signal,
       })
       if (entry.disposed) return
       entry.consecutiveErrors = 0
-      entry.fileVersion = page.fileVersion ?? entry.fileVersion
-      if (page.latestSeq !== null) entry.latestSeq = page.latestSeq
-      const runningChanged = page.running !== entry.running
-      const titleChanged = page.title !== undefined && page.title !== entry.title
-      const turnsJson = page.turns !== undefined ? JSON.stringify(page.turns) : undefined
-      const todosJson = page.todos !== undefined ? JSON.stringify(page.todos) : undefined
-      const turnsChanged = turnsJson !== undefined && turnsJson !== entry.turnsJson
-      const todosChanged = todosJson !== undefined && todosJson !== entry.todosJson
-      entry.running = page.running
-      if (page.title !== undefined) entry.title = page.title
-      if (turnsJson !== undefined) entry.turnsJson = turnsJson
-      if (todosJson !== undefined) entry.todosJson = todosJson
+      let runningChanged = false
+      let titleChanged = false
+      let turnsChanged = false
+      let todosChanged = false
+      if (!page.unchanged) {
+        entry.fileVersion = page.fileVersion ?? entry.fileVersion
+        if (page.latestSeq !== null) entry.latestSeq = page.latestSeq
+        runningChanged = page.running !== entry.running
+        titleChanged = page.title !== undefined && page.title !== entry.title
+        const turnsJson = page.turns !== undefined ? JSON.stringify(page.turns) : undefined
+        const todosJson = page.todos !== undefined ? JSON.stringify(page.todos) : undefined
+        turnsChanged = turnsJson !== undefined && turnsJson !== entry.turnsJson
+        todosChanged = todosJson !== undefined && todosJson !== entry.todosJson
+        entry.running = page.running
+        if (page.title !== undefined) entry.title = page.title
+        if (turnsJson !== undefined) entry.turnsJson = turnsJson
+        if (todosJson !== undefined) entry.todosJson = todosJson
+      }
 
       if (params.afterSeq !== undefined) {
         if (!page.unchanged && (page.items.length > 0 || runningChanged || titleChanged || turnsChanged || todosChanged)) {
@@ -1722,6 +1812,7 @@ export class RemoteProjectsManager {
     const entry = this.watches.get(watchKey)
     if (entry === undefined) return
     entry.disposed = true
+    entry.controller.abort()
     if (entry.timer !== undefined) {
       clearTimeout(entry.timer)
       entry.timer = undefined
@@ -1751,7 +1842,9 @@ export class RemoteProjectsManager {
         filePath: entry.filePath,
         afterSeq: entry.latestSeq ?? -1,
         previousFileVersion: entry.fileVersion,
+        previousRunning: entry.running,
         limit: 80,
+        signal: entry.controller.signal,
       })
       if (entry.disposed) return
       if (entry.consecutiveErrors > 0) {
@@ -1860,6 +1953,7 @@ export class RemoteProjectsManager {
     this.pendingPromptImageBytes += entry.data.length
     return {
       id,
+      attachmentId: `sha256:${createHash('sha256').update(entry.data).digest('hex')}`,
       mediaType: entry.mediaType,
       bytes: entry.data.length,
       ...(entry.name !== undefined ? { name: entry.name } : {}),
@@ -1912,6 +2006,12 @@ export class RemoteProjectsManager {
     }
   }
 
+  discardPromptImage(id: string): boolean {
+    if (!this.pendingPromptImages.has(id)) return false
+    this.removePromptImages([id])
+    return true
+  }
+
   /**
    * Launch an interactive turn on a remote host via `dsh headless --json`,
    * streaming NDJSON live events back over the WebSocket with clean cancellation.
@@ -1932,6 +2032,8 @@ export class RemoteProjectsManager {
       mode?: 'queue' | 'steer'
       stream?: boolean
       freshSession?: boolean
+      awaitRemoteAccept?: boolean
+      onRunId?: (runId: string) => void
     },
     send: (frame: RemoteProjectsServerFrame) => void,
   ): Promise<void> {
@@ -1995,6 +2097,7 @@ export class RemoteProjectsManager {
       abort,
     }
     this.activeTurns.set(runId, activeEntry)
+    params.onRunId?.(runId)
     const started = this.now()
     let resolvedSessionId = cleanSessionId
     let imagesRemoved = false
@@ -2040,7 +2143,7 @@ export class RemoteProjectsManager {
         let hostSessionId = cleanSessionId
         let hostLineRemainder = ''
         const acceptHost = (sessionId: string): void => {
-          if (hostAccepted) return
+          if (hostAccepted || activeEntry.cancelRequested === true || abort.signal.aborted || this.activeTurns.get(runId) !== activeEntry) return
           hostAccepted = true
           if (sessionId !== '') hostSessionId = sessionId
           if (hostSessionId !== undefined) activeEntry.sessionId = hostSessionId
@@ -2222,19 +2325,38 @@ export class RemoteProjectsManager {
       }))
       const command = buildRemoteTurnCommand(turnInput)
       const stdin = buildRemoteTurnStdin(turnInput, prompt, imageInputs)
-      if (imageIds.length > 0) {
+      const awaitRemoteAccept = params.awaitRemoteAccept === true
+      if (!awaitRemoteAccept && imageIds.length > 0) {
         this.removePromptImages(imageIds)
         imagesRemoved = true
       }
-
-      send({
-        type: 'turn_started',
-        requestId: params.requestId,
-        runId,
-        alias,
-        cwd: cleanCwd,
-        ...(cleanSessionId !== undefined ? { sessionId: cleanSessionId } : {}),
-      })
+      if (!awaitRemoteAccept) {
+        send({
+          type: 'turn_started',
+          requestId: params.requestId,
+          runId,
+          alias,
+          cwd: cleanCwd,
+          ...(cleanSessionId !== undefined ? { sessionId: cleanSessionId } : {}),
+        })
+      }
+      let remoteAccepted = !awaitRemoteAccept
+      const acceptRemote = (): void => {
+        if (remoteAccepted || activeEntry.cancelRequested === true || abort.signal.aborted || this.activeTurns.get(runId) !== activeEntry) return
+        remoteAccepted = true
+        if (imageIds.length > 0) {
+          this.removePromptImages(imageIds)
+          imagesRemoved = true
+        }
+        send({
+          type: 'turn_started',
+          requestId: params.requestId,
+          runId,
+          alias,
+          cwd: cleanCwd,
+          ...(cleanSessionId !== undefined ? { sessionId: cleanSessionId } : {}),
+        })
+      }
 
       let finalOutcome: { ok: boolean; text?: string; error?: string } | undefined
       let lineRemainder = ''
@@ -2246,6 +2368,7 @@ export class RemoteProjectsManager {
           resolvedSessionId = decoded.sessionId
           activeEntry.sessionId = decoded.sessionId
         }
+        if (decoded.accepted === true) acceptRemote()
         if (decoded.event !== undefined) {
           send({
             type: 'turn_event',
@@ -2429,9 +2552,10 @@ export class RemoteProjectsManager {
     if (result.cancelled || result.exitCode !== 0) return null
     if (result.stdout.length === 0) return 0
     try {
-      const parsed = JSON.parse(result.stdout.toString('utf8').trim()) as { ok?: unknown; signalled?: unknown }
+      const parsed = JSON.parse(result.stdout.toString('utf8').trim()) as { ok?: unknown; signalled?: unknown; markerWritten?: unknown }
       if (parsed !== null && typeof parsed === 'object' && parsed.ok === true) {
-        return Array.isArray(parsed.signalled) ? parsed.signalled.length : 0
+        const count = Array.isArray(parsed.signalled) ? parsed.signalled.length : 0
+        return count > 0 ? count : (parsed.markerWritten === true ? 1 : 0)
       }
       return null
     } catch {
@@ -2483,6 +2607,36 @@ export class RemoteProjectsManager {
     return task
   }
 
+  private async refreshHostTurnRuns(alias: string, sessionIds: readonly string[]): Promise<boolean> {
+    const ids = [...new Set(sessionIds.filter(id => id !== ''))].slice(0, 200)
+    if (ids.length === 0) return true
+    const clear = (): void => {
+      const states = this.hostTurnRunningByAlias.get(alias)
+      for (const id of ids) states?.delete(id)
+    }
+    try {
+      const responses = await this.hostTurnResponses(alias, { op: 'session-states', sessionIds: ids }, 'session states', { timeoutMs: 8_000 })
+      for (const response of responses) {
+        if (response.type !== 'session-states') continue
+        const requested = new Set(ids)
+        const next = this.hostTurnRunningByAlias.get(alias) ?? new Map<string, boolean>()
+        const seen = new Set<string>()
+        for (const item of response.states) {
+          if (!requested.has(item.sessionId) || typeof item.running !== 'boolean') continue
+          next.set(item.sessionId, item.running)
+          seen.add(item.sessionId)
+        }
+        if (seen.size !== requested.size) break
+        this.hostTurnRunningByAlias.set(alias, next)
+        return true
+      }
+    } catch {
+      // Older bridges and transient state failures retain the conservative open-turn fallback.
+    }
+    clear()
+    return false
+  }
+
   private markHostTurnUnavailable(alias: string): void {
     const prev = this.snapshots.get(alias)
     if (prev === undefined) return
@@ -2513,8 +2667,11 @@ export class RemoteProjectsManager {
     if (!openTurn) return false
     if (this.isLocalTurnActive(alias, sessionId)) return true
     if (this.detachedRunsCache.get(alias)?.sessionIds.has(sessionId)) return true
-    if (hostTurnAlive !== undefined) return hostTurnAlive
     const snapshot = this.snapshots.get(alias)
+    const hostUnavailable = hostTurnAlive !== undefined ? !hostTurnAlive : snapshot?.hostTurnAvailable === false
+    const hostRunning = hostUnavailable ? undefined : this.hostTurnRunningByAlias.get(alias)?.get(sessionId)
+    if (hostRunning !== undefined) return hostRunning
+    if (hostTurnAlive !== undefined) return hostTurnAlive
     return snapshot === undefined || snapshot.hostTurnAvailable !== false
   }
 
@@ -2611,6 +2768,38 @@ export class RemoteProjectsManager {
       if (response.type === 'error') throw new Error(response.error)
     }
     throw new Error('remote subagent interrupt returned no acknowledgement')
+  }
+
+  /** Change a session or continuable subagent model on the remote DSH host through its own controllers. */
+  async selectRemoteModel(params: {
+    alias: string
+    sessionId: string
+    provider: string
+    model: string
+    reasoningEffort?: string
+    subagent?: boolean
+  }): Promise<void> {
+    const request: HostTurnRequest = {
+      op: 'select-model',
+      sessionId: params.sessionId,
+      provider: params.provider,
+      model: params.model,
+      ...(params.reasoningEffort !== undefined ? { reasoningEffort: params.reasoningEffort } : {}),
+      ...(params.subagent === true ? { subagent: true } : {}),
+    }
+    for (const response of await this.hostTurnResponses(params.alias, request, 'model selection', { timeoutMs: 30_000 })) {
+      if (response.type === 'selected-model') return
+      if (response.type === 'error') {
+        if (response.error === 'unknown operation') {
+          throw new RemoteActionError(
+            'remote dsh-ssh host bridge does not support model selection; update dsh-ssh on the remote host',
+            'ssh/host-turn-model-unsupported',
+          )
+        }
+        throw new RemoteActionError(response.error, response.code ?? 'ssh/host-turn-model-failed', response.details)
+      }
+    }
+    throw new Error('remote model selection returned no acknowledgement')
   }
 
   /** Fork a side conversation on the remote DSH host from an existing session. */
@@ -2786,8 +2975,11 @@ export class RemoteProjectsManager {
   dispose(): void {
     this.disposed = true
     this.stopAllStreams()
+    for (const entry of this.inFlightSession.values()) entry.controller.abort()
+    this.inFlightSession.clear()
     this.detachedRunsCache.clear()
     this.detachedRunsInFlight.clear()
+    this.hostTurnRunningByAlias.clear()
     for (const worker of this.workers.values()) worker.dispose()
     this.workers.clear()
     this.parsedLru.clear()

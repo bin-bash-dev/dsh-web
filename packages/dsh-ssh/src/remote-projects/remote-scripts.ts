@@ -6,6 +6,7 @@
  */
 
 import { gunzipSync } from 'node:zlib'
+import { getSessionParserSource } from './session-parser-source.ts'
 import type {
   RemoteAgentPresetOption,
   RemoteModelOption,
@@ -210,9 +211,9 @@ export interface RemoteIndexProbeOutput {
 
 export const INDEX_PROBE_CACHE_FILE = 'dsh-ssh-index-cache-v1.json'
 export const INDEX_PROBE_CACHE_VERSION = 1
-const PROBE_CACHE_ROOTS = ['sessions', 'storages', 'profiles', 'settings.yaml', 'dsh-ssh-host-turn.sock']
+const PROBE_CACHE_ROOTS = ['sessions', 'storages', 'profiles', 'settings.yaml', 'dsh-ssh-host-turn.sock', 'dsh-ssh-mirrors.json']
 const PROBE_CACHE_MARKER = 'DSH_SSH_PROBE_CACHE:'
-const PROBE_CACHE_MAX_CHARS = 1024 * 1024
+const PROBE_CACHE_MAX_BYTES = 1024 * 1024
 const SCRIPT_PROBE_CACHE_KEY = String.raw`function probeCacheInputKey(input) {
   return JSON.stringify([
     input && input.dshHome ? input.dshHome : '',
@@ -253,14 +254,15 @@ export function buildIndexCacheCheckCommand(input: { dshHome?: string; dshBin?: 
   const script = [
     'H=' + homeExpr,
     'C="$H/' + INDEX_PROBE_CACHE_FILE + '"',
-    'if [ ! -f "$C" ]; then printf \'DSH_SSH_PROBE_CACHE:miss\\n\'; exit 0; fi',
+    'S="$C.stamp"',
+    'if [ ! -f "$C" ] || [ ! -f "$S" ]; then printf \'DSH_SSH_PROBE_CACHE:miss\\n\'; exit 0; fi',
     binSelect,
     'set --',
     'R=""',
-    'for P in "$H/sessions" "$H/storages" "$H/profiles" "$H/settings.yaml" "$H/dsh-ssh-host-turn.sock"; do if [ -e "$P" ]; then R="${R}1"; set -- "$@" "$P"; else R="${R}0"; fi; done',
+    'for P in "$H/sessions" "$H/storages" "$H/profiles" "$H/settings.yaml" "$H/dsh-ssh-host-turn.sock" "$H/dsh-ssh-mirrors.json"; do if [ -e "$P" ]; then R="${R}1"; set -- "$@" "$P"; else R="${R}0"; fi; done',
     'if [ -n "$D" ] && [ -e "$D" ]; then set -- "$@" "$D"; fi',
     'if [ "$#" -gt 0 ]; then',
-    '  N=$(find "$@" -newer "$C" -print 2>/dev/null) || { printf \'DSH_SSH_PROBE_CACHE:stale\\n\'; exit 0; }',
+    '  N=$(find -H "$@" \\( -newer "$S" -o -cnewer "$S" \\) -print 2>/dev/null) || { printf \'DSH_SSH_PROBE_CACHE:stale\\n\'; exit 0; }',
     '  if [ -n "$N" ]; then printf \'DSH_SSH_PROBE_CACHE:stale\\n\'; exit 0; fi',
     'fi',
     'IFS= read -r J < "$C"',
@@ -454,6 +456,7 @@ function readJsonCached(filePath, mtimeMs, size) {
 }
 
 async function run(input, ctx) {
+  const scanStartMs = Date.now();
   if (ctx && ctx.tryShortCircuit) {
     const quick = ctx.tryShortCircuit(input);
     if (quick) return quick;
@@ -465,8 +468,12 @@ try {
   const wsPath = path.join(dshHome, 'storages', 'workspace.json');
   const projCacheDir = path.join(dshHome, 'storages', 'session_projcache', 'sessions');
   const sessionsRoot = path.join(dshHome, 'sessions');
+  const mirrorRegistryPath = path.join(dshHome, 'dsh-ssh-mirrors.json');
 
   const fpParts = [];
+  let mirrorRegistrySource = null;
+  try { mirrorRegistrySource = fs.readFileSync(mirrorRegistryPath, 'utf8'); } catch {}
+  fpParts.push('mr:' + (mirrorRegistrySource === null ? 'none' : crypto.createHash('sha256').update(mirrorRegistrySource).digest('hex')));
   const wsStat = safeStat(wsPath);
   if (wsStat) fpParts.push('ws:' + Math.trunc(wsStat.mtimeMs) + ':' + wsStat.size);
   else fpParts.push('ws:none');
@@ -536,7 +543,7 @@ try {
   } catch {}
   if (hostTurnAvailable) hostTurnAvailable = await readHostTurnHello(hostTurnSocketPath);
   fpParts.push('ht:' + (hostTurnAvailable ? '1' : '0'));
-  fpParts.push('pv:3');
+  fpParts.push('pv:4');
 
   function readHostTurnHello(sockPath) {
     return new Promise(function(resolve) {
@@ -735,6 +742,19 @@ try {
   const pinnedSet = new Set(Array.isArray(globalState.pinnedSessionIds) ? globalState.pinnedSessionIds : []);
   const archivedSet = new Set(Array.isArray(globalState.archivedSessionIds) ? globalState.archivedSessionIds : []);
 
+  const mirrorSessionIds = new Set();
+  let mirrorRegistry = null;
+  if (mirrorRegistrySource !== null) {
+    try { mirrorRegistry = JSON.parse(mirrorRegistrySource); } catch {}
+  }
+  if (mirrorRegistry && mirrorRegistry.version === 1 && mirrorRegistry.sessions && typeof mirrorRegistry.sessions === 'object' && !Array.isArray(mirrorRegistry.sessions)) {
+    for (const [localId, record] of Object.entries(mirrorRegistry.sessions)) {
+      if (!record || typeof record !== 'object' || Array.isArray(record)) continue;
+      if (typeof record.alias !== 'string' || record.alias.trim() === '' || typeof record.remoteId !== 'string' || record.remoteId.trim() === '') continue;
+      mirrorSessionIds.add(localId);
+    }
+  }
+
   const sessionMap = new Map();
   const allSessionIds = new Set([...projCacheFiles.keys(), ...diskSessionFiles.keys()]);
   for (const wid of workspaceOrder) {
@@ -745,6 +765,7 @@ try {
   }
 
   for (const sid of allSessionIds) {
+    if (mirrorSessionIds.has(sid)) continue;
     const pc = projCacheFiles.get(sid);
     const sf = diskSessionFiles.get(sid);
     let cwd = '';
@@ -1142,12 +1163,25 @@ try {
       try { return fs.existsSync(path.join(dshHome, rel)) ? '1' : '0'; } catch { return '0'; }
     }).join('');
     const cachePayload = JSON.stringify({ version: ${INDEX_PROBE_CACHE_VERSION}, inputKey: probeCacheInputKey(input), roots: cacheRoots, result: result });
-    if (cachePayload.length <= ${PROBE_CACHE_MAX_CHARS}) {
+    if (Buffer.byteLength(cachePayload, 'utf8') <= ${PROBE_CACHE_MAX_BYTES}) {
       const cachePath = path.join(dshHome, '${INDEX_PROBE_CACHE_FILE}');
       const cacheTmp = cachePath + '.' + process.pid + '.' + Math.random().toString(36).slice(2) + '.tmp';
       fs.writeFileSync(cacheTmp, cachePayload, { mode: 0o600 });
       try { fs.chmodSync(cacheTmp, 0o600); } catch {}
+      // Backdate snapshot mtime 2s before scan start so concurrent input edits never compare older.
+      const cacheMtimeSec = Math.floor((scanStartMs - 2000) / 1000);
+      fs.utimesSync(cacheTmp, cacheMtimeSec, cacheMtimeSec);
       fs.renameSync(cacheTmp, cachePath);
+      // Companion stamp holds exact scan-start mtime so the shell check is not skewed by the 2s backdate.
+      const stampPath = cachePath + '.stamp';
+      const stampTmp = stampPath + '.' + process.pid + '.' + Math.random().toString(36).slice(2) + '.tmp';
+      fs.writeFileSync(stampTmp, String(scanStartMs), { mode: 0o600 });
+      try { fs.chmodSync(stampTmp, 0o600); } catch {}
+      fs.utimesSync(stampTmp, scanStartMs / 1000, scanStartMs / 1000);
+      fs.renameSync(stampTmp, stampPath);
+    } else {
+      try { fs.unlinkSync(path.join(dshHome, '${INDEX_PROBE_CACHE_FILE}')); } catch {}
+      try { fs.unlinkSync(path.join(dshHome, '${INDEX_PROBE_CACHE_FILE}') + '.stamp'); } catch {}
     }
   } catch {}
   if (ctx && ctx.endScan) ctx.endScan(scanToken, input, result);
@@ -1350,6 +1384,8 @@ export interface RemoteSessionReadOutput {
   mode?: 'remote-projected' | 'raw-zstd' | 'raw-mirror'
   fileVersion?: string
   cwd?: string
+  workingDirectory?: string | null
+  workingDirectoryHost?: { id: string; cwd: string } | null
   title?: string
   model?: string
   provider?: string
@@ -1369,6 +1405,8 @@ export interface RemoteSessionReadOutput {
   rawBase64?: string
   error?: string
 }
+
+const SESSION_PARSER_RUNTIME = getSessionParserSource()
 
 const SESSION_READ_BODY = String.raw`
 function __makeSessionRead() {
@@ -1428,670 +1466,11 @@ function tryDecompress(raw, filePath) {
   }
 }
 
-function truncateText(text, maxChars) {
-  const totalBytes = Buffer.byteLength(text, 'utf8');
-  if (text.length <= maxChars) return { text, truncated: false, totalBytes };
-  return { text: text.slice(0, maxChars), truncated: true, totalBytes };
-}
-
-function stringifyArgs(v) {
-  if (v === undefined || v === null) return undefined;
-  if (typeof v === 'string') return v;
-  try { return JSON.stringify(v); } catch { return String(v); }
-}
-
-const ATT_ID_RE = /^sha256:[a-f0-9]{64}$/;
-const IMG_MIME_SET = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
-const DATA_IMG_RE = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,[A-Za-z0-9+/=\s]+$/i;
-const RASTER_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/i;
-
-function normImgMime(raw) {
-  if (typeof raw !== 'string') return undefined;
-  const low = raw.trim().toLowerCase();
-  if (low === 'image/jpg') return 'image/jpeg';
-  return IMG_MIME_SET.has(low) ? low : undefined;
-}
-
-function safeHttpImgUrl(raw) {
-  if (typeof raw !== 'string') return undefined;
-  const tr = raw.trim();
-  if (!/^https?:\/\//i.test(tr)) return undefined;
-  try {
-    const u = new URL(tr);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return undefined;
-    return u.toString();
-  } catch { return undefined; }
-}
-
-function extractImageRef(part, eventSeq, partIndex) {
-  const att = part.attachment && typeof part.attachment === 'object' ? part.attachment : null;
-  const attId = (att && typeof att.attachmentId === 'string' ? att.attachmentId : (typeof part.attachmentId === 'string' ? part.attachmentId : ''));
-  if (attId && ATT_ID_RE.test(attId)) {
-    const mediaType = normImgMime((att && (att.mediaType || att.mimeType)) || part.mediaType);
-    const width = typeof (att ? att.width : part.width) === 'number' ? (att ? att.width : part.width) : undefined;
-    const height = typeof (att ? att.height : part.height) === 'number' ? (att ? att.height : part.height) : undefined;
-    const bytes = typeof (att ? att.bytes : part.bytes) === 'number' ? (att ? att.bytes : part.bytes) : undefined;
-    const name = typeof (att ? att.name : part.name) === 'string' ? (att ? att.name : part.name) : undefined;
-    return {
-      source: 'attachment',
-      attachmentId: attId,
-      ...(mediaType ? { mediaType } : {}),
-      ...(width && width > 0 ? { width } : {}),
-      ...(height && height > 0 ? { height } : {}),
-      ...(bytes && bytes > 0 ? { bytes } : {}),
-      ...(name ? { name } : {}),
-    };
-  }
-  const srcObj = part.source && typeof part.source === 'object' ? part.source : null;
-  const iuObj = part.image_url && typeof part.image_url === 'object' ? part.image_url : null;
-  const urlCand = (iuObj && typeof iuObj.url === 'string' ? iuObj.url : (typeof part.image_url === 'string' ? part.image_url : (typeof part.url === 'string' ? part.url : undefined)));
-  const dataCand = (typeof part.data === 'string' && part.data)
-    || (srcObj && typeof srcObj.data === 'string' && srcObj.data)
-    || (urlCand && DATA_IMG_RE.test(urlCand) ? urlCand : undefined);
-  if (dataCand && eventSeq !== undefined) {
-    const m = DATA_IMG_RE.exec(dataCand);
-    const mediaType = normImgMime((m && m[1]) || part.mediaType || part.mimeType || (srcObj && (srcObj.media_type || srcObj.mediaType)));
-    const name = typeof part.name === 'string' && part.name ? part.name : undefined;
-    return {
-      source: 'inline',
-      seq: eventSeq,
-      partIndex,
-      ...(mediaType ? { mediaType } : {}),
-      ...(name ? { name } : {}),
-    };
-  }
-  const httpUrl = safeHttpImgUrl(urlCand);
-  if (httpUrl) {
-    const name = typeof part.name === 'string' && part.name ? part.name : undefined;
-    return { source: 'url', url: httpUrl, ...(name ? { name } : {}) };
-  }
-  if (typeof part.path === 'string' && part.path && RASTER_EXT_RE.test(part.path)) {
-    const name = typeof part.name === 'string' && part.name ? part.name : undefined;
-    return { source: 'path', path: part.path, ...(name ? { name } : {}) };
-  }
-  return undefined;
-}
-
-function extractParts(content, eventSeq) {
-  if (typeof content === 'string') return { text: content, reasoning: '', toolCalls: [], images: [] };
-  if (!Array.isArray(content)) return { text: '', reasoning: '', toolCalls: [], images: [] };
-  const tp = [], rp = [], tc = [], imgs = [];
-  for (let idx = 0; idx < content.length; idx++) {
-    const part = content[idx];
-    if (typeof part === 'string') { tp.push(part); continue; }
-    if (!part || typeof part !== 'object') continue;
-    const k = part.type;
-    if (k === 'text' || k === 'output_text' || k === 'input_text') {
-      if (typeof part.text === 'string' && part.text) tp.push(part.text);
-    } else if (k === 'reasoning' || k === 'thinking') {
-      const r = typeof part.text === 'string' ? part.text : (typeof part.thinking === 'string' ? part.thinking : '');
-      if (r) rp.push(r);
-    } else if (k === 'tool-call' || k === 'tool_call' || k === 'tool_use') {
-      const cid = (typeof part.id === 'string' && part.id) || (typeof part.callId === 'string' && part.callId) || ('call-' + tc.length);
-      const args = stringifyArgs(part.arguments !== undefined ? part.arguments : part.input);
-      tc.push({ callId: cid, name: typeof part.name === 'string' ? part.name : 'tool', ...(args !== undefined ? { arguments: args } : {}) });
-    } else if (k === 'image' || k === 'image_url') {
-      const imgRef = extractImageRef(part, eventSeq, idx);
-      if (imgRef) imgs.push(imgRef);
-      else tp.push('[image]');
-    } else if (k === 'file' || k === 'attachment') {
-      tp.push('[file: ' + (part.name || part.path || 'attachment') + ']');
-    }
-  }
-  return { text: tp.join('\n'), reasoning: rp.join('\n'), toolCalls: tc, images: imgs };
-}
-
-function contextInfo(source, kind) {
-  const changes = [];
-  if (Array.isArray(source.changes)) {
-    for (const entry of source.changes) {
-      if (!entry || typeof entry !== 'object') continue;
-      const path = typeof entry.path === 'string' && entry.path ? entry.path : undefined;
-      if (!path) continue;
-      changes.push({ path, ...(typeof entry.action === 'string' && entry.action ? { action: entry.action } : {}) });
-    }
-  }
-  const labels = [];
-  if (Array.isArray(source.references)) {
-    for (const entry of source.references) {
-      if (!entry || typeof entry !== 'object') continue;
-      const label = typeof entry.label === 'string' && entry.label ? entry.label : undefined;
-      if (label && !labels.includes(label)) labels.push(label);
-    }
-  }
-  const name = typeof source.name === 'string' && source.name ? source.name : undefined;
-  const form = typeof source.form === 'string' && source.form ? source.form : undefined;
-  const summary = typeof source.summary === 'string' && source.summary ? source.summary : undefined;
-  const senderSessionId = typeof source.senderSessionId === 'string' && source.senderSessionId
-    ? source.senderSessionId
-    : (typeof source.senderId === 'string' && source.senderId ? source.senderId : undefined);
-  const senderName = typeof source.senderName === 'string' && source.senderName
-    ? source.senderName
-    : (typeof source.label === 'string' && source.label ? source.label : undefined);
-  const stopReason = typeof source.stopReason === 'string' && source.stopReason ? source.stopReason : undefined;
-  const provider = typeof source.provider === 'string' && source.provider ? source.provider : undefined;
-  return {
-    kind,
-    ...(form ? { form } : {}),
-    ...(source.baseline === true ? { baseline: true } : {}),
-    ...(changes.length > 0 ? { changes } : {}),
-    ...(labels.length > 0 ? { labels } : {}),
-    ...(name ? { name } : {}),
-    ...(summary ? { summary } : {}),
-    ...(senderSessionId ? { senderSessionId } : {}),
-    ...(senderName ? { senderName } : {}),
-    ...(stopReason ? { stopReason } : {}),
-    ...(provider ? { provider } : {}),
-  };
-}
-
-const TRIGGER_SOURCE_KINDS = {
-  'agent-message': true,
-  'team-message': true,
-  'subagent-settled': true,
-  goal: true,
-  schedule: true,
-  webhook: true,
-  'tool-jobs': true,
-  'cordis-host-runner': true,
-};
-
-function readErrorInfoJs(raw) {
-  if (typeof raw === 'string' && raw) return { message: raw };
-  if (!raw || typeof raw !== 'object') return undefined;
-  const message = typeof raw.message === 'string' && raw.message
-    ? raw.message
-    : (typeof raw.reason === 'string' && raw.reason ? raw.reason : (typeof raw.code === 'string' && raw.code ? raw.code : undefined));
-  if (!message) return undefined;
-  const code = typeof raw.code === 'string' && raw.code ? raw.code : undefined;
-  return objectSpread({ message }, code ? { code } : {});
-}
-
-function objectSpread(base, extra) {
-  for (const key of Object.keys(extra)) base[key] = extra[key];
-  return base;
-}
-
-function readTurnEndJs(data) {
-  const reasonObj = data.reason && typeof data.reason === 'object' ? data.reason : undefined;
-  const reason = typeof data.reason === 'string' && data.reason
-    ? data.reason
-    : (reasonObj && typeof reasonObj.kind === 'string' && reasonObj.kind ? reasonObj.kind : undefined);
-  const error = reasonObj ? readErrorInfoJs(reasonObj.error) : undefined;
-  return { reason, error };
-}
-
-function readTodosJs(raw) {
-  if (!Array.isArray(raw)) return undefined;
-  const out = [];
-  for (const item of raw) {
-    if (!item || typeof item !== 'object') continue;
-    if (typeof item.content !== 'string' || !item.content) continue;
-    if (item.status !== 'pending' && item.status !== 'in_progress' && item.status !== 'completed') continue;
-    out.push({ content: item.content, status: item.status });
-  }
-  return out;
-}
-
-function findNestedCallJs(call, callId) {
-  if (call.callId === callId) return call;
-  const children = call.subCalls || [];
-  for (const child of children) {
-    const found = findNestedCallJs(child, callId);
-    if (found) return found;
-  }
-  return undefined;
-}
-
-function projectJsonl(text, maxToolChars, maxTextChars) {
-  let cwd, title, model, provider, reasoningEffort, permissionMode, agentPreset, openTurn = false, latestEventSeq = null;
-  let turns = 0, steps = 0, uncachedInputTokens = 0, outputTokens = 0, cacheReadTokens = 0, cacheWriteTokens = 0;
-  let lastContextTokens, currentTurnStart, currentTurnOutput = 0, lastDurationMs, lastOutputTokens;
-  let currentTurnNo;
-  let contextWindow, llmMs = 0, toolMs = 0, decodeMs = 0, decodeTokens = 0;
-  const items = [];
-  const toolIndex = new Map();
-  const toolOwner = new Map();
-  const turnMap = new Map();
-  const stepStartTimes = new Map();
-  const toolStartTimes = new Map();
-  const retryItems = new Map();
-  const commandItems = new Map();
-  const pendingRetriesByTurn = new Map();
-  const untaggedRetries = [];
-  let hasCompaction = false;
-  let todos;
-  const ensureTurn = (turnNo) => {
-    let entry = turnMap.get(turnNo);
-    if (!entry) { entry = { turn: turnNo }; turnMap.set(turnNo, entry); }
-    return entry;
-  };
-  const bumpItemSeq = (owner, eventSeq) => {
-    if (!owner || eventSeq === undefined) return;
-    const prev = owner.updatedSeq !== undefined ? owner.updatedSeq : owner.seq;
-    if (eventSeq > prev) owner.updatedSeq = eventSeq;
-  };
-  const lines = text.split('\n');
-  for (let i = 0; i < lines.length; i++) {
-    const l = lines[i].trim();
-    if (!l) continue;
-    let e;
-    try { e = JSON.parse(l); } catch { continue; }
-    if (!e || typeof e !== 'object') continue;
-    const type = e.type;
-    if (type === 'session') {
-      if (typeof e.cwd === 'string') cwd = e.cwd;
-      continue;
-    }
-    const seq = typeof e.seq === 'number' && Number.isFinite(e.seq) ? e.seq : undefined;
-    if (seq !== undefined) latestEventSeq = latestEventSeq === null ? seq : Math.max(latestEventSeq, seq);
-    const time = typeof e.time === 'number' && Number.isFinite(e.time) ? e.time : 0;
-    const data = e.data && typeof e.data === 'object' ? e.data : {};
-
-    if (type === 'session/title') {
-      if (typeof data.title === 'string' && data.title.trim()) title = data.title.trim();
-    } else if (type === 'working-directory/change' || type === 'workspace-root/change') {
-      const nc = typeof data.cwd === 'string' ? data.cwd : data.path;
-      if (typeof nc === 'string' && nc) cwd = nc;
-    } else if (type === 'model/selection') {
-      if (typeof data.model === 'string') model = data.model;
-      if (typeof data.provider === 'string') provider = data.provider;
-      if (typeof data.reasoningEffort === 'string') reasoningEffort = data.reasoningEffort;
-    } else if (type === 'request/context') {
-      if (typeof data.contextWindow === 'number' && Number.isFinite(data.contextWindow)) contextWindow = data.contextWindow;
-    } else if (type === 'request/header') {
-      const cfg = data.header && typeof data.header === 'object' && data.header.config && typeof data.header.config === 'object'
-        ? data.header.config
-        : null;
-      if (cfg) {
-        if (typeof cfg.model === 'string') model = cfg.model;
-        if (typeof cfg.provider === 'string') provider = cfg.provider;
-        if (typeof cfg.reasoningEffort === 'string') reasoningEffort = cfg.reasoningEffort;
-      }
-    } else if (type === 'permission/preset' || type === 'sandbox/mode') {
-      const p = typeof data.preset === 'string' ? data.preset : (typeof data.mode === 'string' ? data.mode : data.value);
-      if (p === 'workspace-write' || p === 'danger-full-access' || p === 'read-only') permissionMode = p;
-    } else if (type === 'agent-preset/selected') {
-      const p = typeof data.agentPreset === 'string' && data.agentPreset !== ''
-        ? data.agentPreset
-        : (typeof data.dshSshPreset === 'string' ? data.dshSshPreset : '');
-      if (p !== '') agentPreset = p;
-    } else if (type === 'turn/start') {
-      openTurn = true;
-      turns += 1;
-      currentTurnStart = time > 0 ? time : undefined;
-      currentTurnOutput = 0;
-      const turnNo = typeof data.turn === 'number' ? data.turn : turns;
-      currentTurnNo = turnNo;
-      const entry = ensureTurn(turnNo);
-      if (time > 0) entry.startedAt = time;
-    } else if (type === 'step/start') {
-      steps += 1;
-      if (typeof data.turn === 'number' && typeof data.step === 'number' && time > 0) {
-        stepStartTimes.set(data.turn + ':' + data.step, time);
-      }
-    } else if (type === 'turn/end') {
-      openTurn = false;
-      if (currentTurnStart !== undefined && time >= currentTurnStart) {
-        lastDurationMs = Math.max(1, time - currentTurnStart);
-        if (currentTurnOutput > 0) lastOutputTokens = currentTurnOutput;
-      }
-      const turnNo = typeof data.turn === 'number' ? data.turn : turns;
-      if (currentTurnNo === turnNo) currentTurnNo = undefined;
-      const entry = ensureTurn(turnNo);
-      if (time > 0) entry.endedAt = time;
-      const ended = readTurnEndJs(data);
-      if (ended.reason) entry.reason = ended.reason;
-      if (ended.error) entry.error = ended.error;
-      const cancelScheduledRetry = (item) => {
-        if (!item.retry || item.retry.state !== 'scheduled') return;
-        item.retry = objectSpread(objectSpread({}, item.retry), { state: 'cancelled' });
-        bumpItemSeq(item, seq);
-      };
-      const turnRetries = pendingRetriesByTurn.get(turnNo);
-      if (turnRetries) {
-        pendingRetriesByTurn.delete(turnNo);
-        for (const item of turnRetries) cancelScheduledRetry(item);
-      }
-      if (untaggedRetries.length > 0) {
-        for (const item of untaggedRetries.splice(0)) cancelScheduledRetry(item);
-      }
-      if (ended.reason === 'error') {
-        const errItem = { seq: seq !== undefined ? seq : items.length, time, kind: 'turn-error', turn: turnNo, text: '' };
-        if (ended.error) errItem.error = ended.error;
-        items.push(errItem);
-      } else if (ended.reason === 'max-tokens') {
-        items.push({ seq: seq !== undefined ? seq : items.length, time, kind: 'turn-max-tokens', turn: turnNo, text: '' });
-      }
-    } else if (type === 'user/message') {
-      const source = data.source && typeof data.source === 'object' ? data.source : {};
-      const sourceKind = typeof source.kind === 'string' && source.kind ? source.kind : undefined;
-      const ex = extractParts(data.content !== undefined ? data.content : (data.message && data.message.content), seq);
-      const b = truncateText(ex.text, maxTextChars);
-      if (!b.text && ex.images.length === 0) continue;
-      if (sourceKind === 'compact-checkpoint') {
-        if (!hasCompaction) {
-          hasCompaction = true;
-          items.push({
-            seq: seq !== undefined ? seq : items.length,
-            time,
-            kind: 'compaction',
-            text: b.text,
-            ...(b.truncated ? { truncated: true, totalBytes: b.totalBytes } : {}),
-          });
-        }
-        continue;
-      }
-      if (sourceKind !== undefined && sourceKind !== 'user') {
-        items.push({
-          seq: seq !== undefined ? seq : items.length,
-          time,
-          kind: TRIGGER_SOURCE_KINDS[sourceKind] === true ? 'trigger' : 'context',
-          text: b.text,
-          sourceKind,
-          ...(currentTurnNo !== undefined ? { turn: currentTurnNo } : {}),
-          context: contextInfo(source, sourceKind),
-          ...(ex.images.length > 0 ? { images: ex.images } : {}),
-          ...(b.truncated ? { truncated: true, totalBytes: b.totalBytes } : {}),
-        });
-        continue;
-      }
-      items.push({
-        seq: seq !== undefined ? seq : items.length,
-        time,
-        kind: 'user',
-        text: b.text,
-        ...(currentTurnNo !== undefined ? { turn: currentTurnNo } : {}),
-        ...(sourceKind !== undefined ? { sourceKind } : {}),
-        ...(ex.images.length > 0 ? { images: ex.images } : {}),
-        ...(b.truncated ? { truncated: true, totalBytes: b.totalBytes } : {}),
-      });
-    } else if (type === 'assistant/message') {
-      const msg = data.message && typeof data.message === 'object' ? data.message : data;
-      const ex = extractParts(msg.content, seq);
-      const rRaw = ex.reasoning || (typeof msg.reasoning === 'string' ? msg.reasoning : (typeof msg.reasoning_content === 'string' ? msg.reasoning_content : ''));
-      const bt = truncateText(ex.text, maxTextChars);
-      const br = rRaw ? truncateText(rRaw, maxTextChars).text : undefined;
-      const bTools = ex.toolCalls.map(tc => {
-        const ab = tc.arguments !== undefined ? truncateText(tc.arguments, maxToolChars) : undefined;
-        const call = {
-          callId: tc.callId,
-          name: tc.name,
-          ...(time > 0 ? { time } : {}),
-          ...(typeof data.step === 'number' ? { step: data.step } : {}),
-          done: false,
-          ...(ab !== undefined ? { arguments: ab.text } : {}),
-        };
-        if (call.callId) toolIndex.set(call.callId, call);
-        return call;
-      });
-      if (!bt.text && !br && bTools.length === 0 && ex.images.length === 0) continue;
-      const u = data.usage && typeof data.usage === 'object' ? data.usage : null;
-      let msgInputTokens = undefined;
-      if (u) {
-        const uCr = typeof u.cacheReadTokens === 'number' ? u.cacheReadTokens : (typeof u.cachedInputTokens === 'number' ? u.cachedInputTokens : 0);
-        const uCw = typeof u.cacheWriteTokens === 'number' ? u.cacheWriteTokens : 0;
-        const rawTotalIn = typeof u.inputTokens === 'number' ? u.inputTokens : (typeof u.prompt_tokens === 'number' ? u.prompt_tokens : undefined);
-        const uIn = typeof u.uncachedInputTokens === 'number'
-          ? u.uncachedInputTokens
-          : (rawTotalIn !== undefined ? Math.max(0, rawTotalIn - uCr - uCw) : 0);
-        const uOut = typeof u.outputTokens === 'number' ? u.outputTokens : (typeof u.completion_tokens === 'number' ? u.completion_tokens : 0);
-        uncachedInputTokens += uIn;
-        outputTokens += uOut;
-        cacheReadTokens += uCr;
-        cacheWriteTokens += uCw;
-        currentTurnOutput += uOut;
-        const totalIn = rawTotalIn !== undefined ? rawTotalIn : (uIn + uCr + uCw);
-        if (totalIn > 0) {
-          lastContextTokens = totalIn;
-          msgInputTokens = totalIn;
-        }
-      }
-      const msgOutputTokens = u && typeof u.outputTokens === 'number'
-        ? u.outputTokens
-        : (u && typeof u.completion_tokens === 'number' ? u.completion_tokens : undefined);
-      const usage = u && (msgInputTokens !== undefined || msgOutputTokens !== undefined || typeof u.reasoningTokens === 'number') ? {
-        ...(msgInputTokens !== undefined ? { inputTokens: msgInputTokens } : {}),
-        ...(msgOutputTokens !== undefined ? { outputTokens: msgOutputTokens } : {}),
-        ...(typeof u.reasoningTokens === 'number' ? { reasoningTokens: u.reasoningTokens } : {}),
-        ...(u && typeof u.uncachedInputTokens === 'number'
-          ? { uncachedInputTokens: u.uncachedInputTokens }
-          : (msgInputTokens !== undefined ? { uncachedInputTokens: Math.max(0, msgInputTokens - (typeof u.cacheReadTokens === 'number' ? u.cacheReadTokens : 0) - (typeof u.cacheWriteTokens === 'number' ? u.cacheWriteTokens : 0)) } : {})),
-        ...(u && typeof u.cacheReadTokens === 'number' ? { cacheReadTokens: u.cacheReadTokens } : {}),
-        ...(u && typeof u.cacheWriteTokens === 'number' ? { cacheWriteTokens: u.cacheWriteTokens } : {}),
-        ...((msgInputTokens !== undefined || msgOutputTokens !== undefined)
-          ? { totalTokens: (msgInputTokens || 0) + (msgOutputTokens || 0) }
-          : {}),
-      } : undefined;
-      if (typeof data.turn === 'number' && typeof data.step === 'number') {
-        const stepStart = stepStartTimes.get(data.turn + ':' + data.step);
-        if (stepStart !== undefined && time >= stepStart) {
-          const elapsed = Math.max(0, time - stepStart);
-          llmMs += elapsed;
-          decodeMs += elapsed;
-          decodeTokens += (usage && typeof usage.outputTokens === 'number') ? usage.outputTokens : 0;
-        }
-      }
-      const assistantItem = {
-        seq: seq !== undefined ? seq : items.length,
-        time,
-        kind: 'assistant',
-        ...(typeof data.turn === 'number' ? { turn: data.turn } : {}),
-        ...(typeof data.step === 'number' ? { step: data.step } : {}),
-        text: bt.text,
-        ...(ex.images.length > 0 ? { images: ex.images } : {}),
-        ...(br ? { reasoning: br } : {}),
-        ...(bTools.length > 0 ? { toolCalls: bTools } : {}),
-        ...(typeof msg.model === 'string' ? { model: msg.model } : (model ? { model } : {})),
-        ...(typeof msg.provider === 'string' ? { provider: msg.provider } : (provider ? { provider } : {})),
-        ...(usage ? { usage } : {}),
-        ...(data.interrupted === true ? { interrupted: true } : {}),
-        ...(bt.truncated ? { truncated: true, totalBytes: bt.totalBytes } : {}),
-      };
-      items.push(assistantItem);
-      for (const tc of bTools) {
-        if (tc.callId) toolOwner.set(tc.callId, assistantItem);
-      }
-    } else if (type === 'tool/call') {
-      const cid = typeof data.callId === 'string' ? data.callId : '';
-      const args = stringifyArgs(data.arguments);
-      const ab = args !== undefined ? truncateText(args, maxToolChars) : undefined;
-      if (cid && toolIndex.has(cid)) {
-        const ex = toolIndex.get(cid);
-        let changed = false;
-        if (time > 0 && ex.time !== time) { ex.time = time; changed = true; }
-        if (ex.step === undefined && typeof data.step === 'number') { ex.step = data.step; changed = true; }
-        if (!toolStartTimes.has(cid) && time > 0) toolStartTimes.set(cid, time);
-        if (ex.arguments === undefined && ab !== undefined) {
-          ex.arguments = ab.text;
-          changed = true;
-        }
-        if (changed) bumpItemSeq(toolOwner.get(cid), seq);
-        continue;
-      }
-      const call = {
-        callId: cid || ('call-' + (seq !== undefined ? seq : items.length)),
-        name: typeof data.name === 'string' ? data.name : 'tool',
-        ...(time > 0 ? { time } : {}),
-        ...(typeof data.step === 'number' ? { step: data.step } : {}),
-        done: false,
-        ...(ab !== undefined ? { arguments: ab.text } : {}),
-      };
-      if (call.callId) {
-        toolIndex.set(call.callId, call);
-        if (time > 0) toolStartTimes.set(call.callId, time);
-      }
-      const prev = items[items.length - 1];
-      if (prev && prev.kind === 'assistant' && (typeof data.turn !== 'number' || prev.turn === data.turn)) {
-        if (prev.toolCalls) prev.toolCalls.push(call);
-        else prev.toolCalls = [call];
-        if (call.callId) toolOwner.set(call.callId, prev);
-        bumpItemSeq(prev, seq);
-      } else {
-        const toolTurn = typeof data.turn === 'number' ? data.turn : currentTurnNo;
-        const toolItem = { seq: seq !== undefined ? seq : items.length, time, kind: 'assistant', ...(toolTurn !== undefined ? { turn: toolTurn } : {}), text: '', toolCalls: [call] };
-        items.push(toolItem);
-        if (call.callId) toolOwner.set(call.callId, toolItem);
-      }
-    } else if (type === 'tool/ptc-dispatch-start' || type === 'tool/ptc-dispatch') {
-      const rootId = typeof data.rootCallId === 'string' && data.rootCallId ? data.rootCallId : '';
-      const parentId = typeof data.parentCallId === 'string' && data.parentCallId ? data.parentCallId : rootId;
-      const subId = typeof data.subCallId === 'string' && data.subCallId ? data.subCallId : '';
-      const root = rootId ? toolIndex.get(rootId) : undefined;
-      if (!root) continue;
-      const parent = parentId === rootId || parentId === '' ? root : findNestedCallJs(root, parentId);
-      if (!parent) continue;
-      const subIdFinal = subId || ('sub-' + (seq !== undefined ? seq : items.length));
-      const name = typeof data.name === 'string' ? data.name : 'tool';
-      const args = stringifyArgs(data.arguments);
-      const ab = args !== undefined ? truncateText(args, maxToolChars) : undefined;
-      if (!parent.subCalls) parent.subCalls = [];
-      let sub = parent.subCalls.find(call => call.callId === subIdFinal);
-      if (!sub) {
-        sub = {
-          callId: subIdFinal,
-          name,
-          ...(time > 0 ? { time } : {}),
-          done: false,
-          ...(ab !== undefined ? { arguments: ab.text } : {}),
-        };
-        parent.subCalls.push(sub);
-      }
-      if (type === 'tool/ptc-dispatch') {
-        const ex = extractParts(data.content, seq);
-        const errText = typeof data.error === 'string'
-          ? data.error
-          : (data.error && typeof data.error.message === 'string' ? data.error.message : undefined);
-        const bt = truncateText(ex.text || errText || '', maxToolChars);
-        sub.output = bt.text;
-        sub.outputTruncated = bt.truncated;
-        sub.outputTotalBytes = bt.totalBytes;
-        if (ex.images.length > 0) sub.images = ex.images;
-        if (data.isError === true || errText !== undefined) sub.isError = true;
-        if (errText !== undefined) sub.error = errText;
-        sub.done = true;
-      }
-      bumpItemSeq(toolOwner.get(rootId), seq);
-    } else if (type === 'tool/result') {
-      const msg = data.message && typeof data.message === 'object' ? data.message : {};
-      const src = msg.source && typeof msg.source === 'object' ? msg.source : {};
-      const cid = (typeof msg.toolCallId === 'string' && msg.toolCallId) || (typeof src.callId === 'string' && src.callId) || (typeof data.callId === 'string' && data.callId) || '';
-      const ex = extractParts(msg.content, seq);
-      const errText = typeof data.error === 'string' ? data.error : (data.error && typeof data.error.message === 'string' ? data.error.message : undefined);
-      const b = truncateText(ex.text || errText || '', maxToolChars);
-      if (cid && toolIndex.has(cid)) {
-        const t = toolIndex.get(cid);
-        t.done = true;
-        t.output = b.text;
-        t.outputTruncated = b.truncated;
-        t.outputTotalBytes = b.totalBytes;
-        if (ex.images.length > 0) t.images = ex.images;
-        if (msg.isError || errText !== undefined) t.isError = true;
-        if (errText !== undefined) t.error = errText;
-        const startTime = toolStartTimes.get(cid);
-        if (startTime !== undefined && time >= startTime) toolMs += Math.max(0, time - startTime);
-        bumpItemSeq(toolOwner.get(cid), seq);
-      }
-    } else if (type === 'todo/write') {
-      todos = readTodosJs(data.todos) || [];
-    } else if (type === 'llm/retry') {
-      const retryId = typeof data.retryId === 'string' ? data.retryId : '';
-      const failure = data.failure && typeof data.failure === 'object' ? data.failure : {};
-      const retry = {
-        retryId,
-        retry: typeof data.retry === 'number' ? data.retry : 1,
-        ...(typeof data.maxRetries === 'number' ? { maxRetries: data.maxRetries } : {}),
-        delayMs: typeof data.delayMs === 'number' ? data.delayMs : 0,
-        message: typeof failure.message === 'string' ? failure.message : (typeof failure.reason === 'string' ? failure.reason : 'request failed'),
-        ...(typeof failure.code === 'string' ? { code: failure.code } : {}),
-        state: 'scheduled',
-        ...(typeof data.provider === 'string' ? { provider: data.provider } : {}),
-      };
-      const item = {
-        seq: seq !== undefined ? seq : items.length,
-        time,
-        kind: 'retry',
-        ...(typeof data.turn === 'number' ? { turn: data.turn } : {}),
-        ...(typeof data.step === 'number' ? { step: data.step } : {}),
-        text: '',
-        retry,
-      };
-      items.push(item);
-      if (retryId) retryItems.set(retryId, item);
-      if (typeof data.turn === 'number') {
-        const pending = pendingRetriesByTurn.get(data.turn);
-        if (pending) pending.push(item);
-        else pendingRetriesByTurn.set(data.turn, [item]);
-      } else {
-        untaggedRetries.push(item);
-      }
-    } else if (type === 'llm/retry-started') {
-      const retryId = typeof data.retryId === 'string' ? data.retryId : '';
-      const item = retryId ? retryItems.get(retryId) : undefined;
-      if (item && item.retry) {
-        item.retry = objectSpread(objectSpread({}, item.retry), { state: 'started' });
-        bumpItemSeq(item, seq);
-      }
-    } else if (type === 'command/run') {
-      const commandId = typeof data.commandId === 'string' ? data.commandId : '';
-      const item = {
-        seq: seq !== undefined ? seq : items.length,
-        time,
-        kind: 'command',
-        ...(typeof data.turn === 'number' ? { turn: data.turn } : {}),
-        text: '',
-        command: {
-          commandId,
-          name: typeof data.name === 'string' ? data.name : 'command',
-          ...(typeof data.args === 'string' ? { args: data.args } : {}),
-          status: 'running',
-        },
-      };
-      items.push(item);
-      if (commandId) commandItems.set(commandId, item);
-    } else if (type === 'command/done') {
-      const commandId = typeof data.commandId === 'string' ? data.commandId : '';
-      const item = commandId ? commandItems.get(commandId) : undefined;
-      if (item && item.command) {
-        item.command = objectSpread(objectSpread({}, item.command), {
-          status: data.kind === 'error' ? 'error' : 'success',
-          ...(typeof data.text === 'string' ? { output: data.text } : {}),
-        });
-        bumpItemSeq(item, seq);
-      }
-    } else if (type === 'compaction/summary') {
-      const ex = extractParts(data.summary);
-      const b = truncateText(ex.text, maxTextChars);
-      if (b.text) {
-        hasCompaction = true;
-        items.push({ seq: seq !== undefined ? seq : items.length, time, kind: 'compaction', text: b.text, ...(b.truncated ? { truncated: true, totalBytes: b.totalBytes } : {}) });
-      }
-    }
-  }
-  const effectiveTurns = turns > 0 ? turns : items.filter(x => x.kind === 'user').length;
-  const effectiveSteps = steps > 0 ? steps : items.filter(x => x.kind === 'assistant').length;
-  const stats = (effectiveTurns > 0 || effectiveSteps > 0 || uncachedInputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0) ? {
-    turns: effectiveTurns,
-    steps: effectiveSteps,
-    uncachedInputTokens,
-    outputTokens,
-    cacheReadTokens,
-    cacheWriteTokens,
-    ...(lastContextTokens !== undefined ? { contextTokens: lastContextTokens } : {}),
-    ...(lastDurationMs !== undefined ? { lastDurationMs } : {}),
-    ...(lastOutputTokens !== undefined ? { lastOutputTokens } : {}),
-    ...(llmMs > 0 ? { llmMs } : {}),
-    ...(toolMs > 0 ? { toolMs } : {}),
-    ...(decodeMs > 0 ? { decodeMs } : {}),
-    ...(decodeTokens > 0 ? { decodeTokens } : {}),
-  } : undefined;
-  return {
-    cwd, title, model, provider, reasoningEffort, permissionMode, agentPreset, stats, running: openTurn, items, latestEventSeq,
-    turns: Array.from(turnMap.values()).sort((a, b) => a.turn - b.turn),
-    ...(todos !== undefined ? { todos } : {}),
-    ...(contextWindow !== undefined ? { contextWindow } : {}),
-  };
-}
+const __SESSION_PARSER_MODULE = { exports: {} };
+(function (module, exports, require) {
+${SESSION_PARSER_RUNTIME}
+})(__SESSION_PARSER_MODULE, __SESSION_PARSER_MODULE.exports, require);
+const __SP = __SESSION_PARSER_MODULE.exports;
 
 function readProjCacheMeta(dshHome, sessionId) {
   try {
@@ -2193,53 +1572,33 @@ try {
       }
       return { ok: true, unchanged: false, mode: 'raw-zstd', fileVersion: fileVersion, rawBase64: raw.toString('base64') };
     }
-    parsed = projectJsonl(text, input.maxToolChars, input.maxTextChars);
+    const projector = (cached && cached.maxToolChars === input.maxToolChars && cached.maxTextChars === input.maxTextChars && cached.projector) ? cached.projector : __SP.createSessionJsonlProjector({ maxToolChars: input.maxToolChars, maxTextChars: input.maxTextChars });
+    parsed = projector.parse(text);
     if (parsedCache.size >= PARSED_CACHE_LIMIT) {
       const oldest = parsedCache.keys().next().value;
       if (oldest !== undefined) parsedCache.delete(oldest);
     }
-    parsedCache.set(found.path, { fileVersion: fileVersion, maxToolChars: input.maxToolChars, maxTextChars: input.maxTextChars, parsed: parsed });
+    parsedCache.set(found.path, { fileVersion: fileVersion, maxToolChars: input.maxToolChars, maxTextChars: input.maxTextChars, parsed: parsed, projector: projector });
   }
   const limit = Math.max(1, Math.min(200, Number(input.limit || 40)));
   const all = parsed.items;
-  let sliced;
-  let hasMoreBefore = false;
-  let latestSeq = null;
-  if (input.afterSeq !== undefined) {
-    const delta = all.filter(it => (it.updatedSeq !== undefined ? it.updatedSeq : it.seq) > input.afterSeq);
-    sliced = delta.length > limit ? delta.slice(delta.length - limit) : delta;
-    latestSeq = parsed.latestEventSeq !== null ? Math.max(parsed.latestEventSeq, input.afterSeq) : input.afterSeq;
-    for (const it of sliced) {
-      latestSeq = Math.max(latestSeq, it.updatedSeq !== undefined ? it.updatedSeq : it.seq);
-    }
-  } else {
-    let end = all.length;
-    if (input.beforeSeq !== undefined) {
-      end = 0;
-      while (end < all.length && all[end].seq < input.beforeSeq) end++;
-    }
-    const start = Math.max(0, end - limit);
-    sliced = all.slice(start, end);
-    hasMoreBefore = start > 0;
-    let winMax = null;
-    for (const it of sliced) {
-      const eff = it.updatedSeq !== undefined ? it.updatedSeq : it.seq;
-      winMax = winMax === null ? eff : Math.max(winMax, eff);
-    }
-    if (input.beforeSeq !== undefined) {
-      latestSeq = winMax;
-    } else if (parsed.latestEventSeq !== null) {
-      latestSeq = winMax !== null ? Math.max(parsed.latestEventSeq, winMax) : parsed.latestEventSeq;
-    } else {
-      latestSeq = winMax;
-    }
-  }
+  const win = __SP.sliceSessionPage(parsed, {
+    alias: '',
+    sessionId: input.sessionId,
+    limit: limit,
+    ...(input.beforeSeq !== undefined ? { beforeSeq: input.beforeSeq } : {}),
+    ...(input.afterSeq !== undefined ? { afterSeq: input.afterSeq } : {}),
+    transport: { mode: 'remote-projected', compressed: false, wireBytes: 0, durationMs: 0 },
+  });
+  const sliced = win.items;
+  const hasMoreBefore = win.hasMoreBefore;
+  const latestSeq = win.latestSeq;
 
   const pcMeta = readProjCacheMeta(dshHome, input.sessionId);
   const validPerm = (v) => (v === 'workspace-write' || v === 'danger-full-access' || v === 'read-only') ? v : undefined;
   const finalPermissionMode = validPerm(parsed.permissionMode) || validPerm(pcMeta && pcMeta.permissionMode);
-  const finalModel = parsed.model || (pcMeta && pcMeta.model);
-  const finalProvider = parsed.provider || (pcMeta && pcMeta.provider);
+  const finalModel = parsed.model || (pcMeta && pcMeta.model) || undefined;
+  const finalProvider = parsed.provider || (pcMeta && pcMeta.provider) || undefined;
   const finalEffort = parsed.reasoningEffort || (pcMeta && pcMeta.reasoningEffort);
   let finalStats = parsed.stats ? { ...parsed.stats } : undefined;
   if (pcMeta) {
@@ -2268,6 +1627,8 @@ try {
     mode: 'remote-projected',
     fileVersion,
     cwd: parsed.cwd,
+    workingDirectory: parsed.workingDirectory !== undefined ? parsed.workingDirectory : (parsed.cwd || null),
+    workingDirectoryHost: parsed.workingDirectoryHost || null,
     title: parsed.title,
     model: finalModel,
     provider: finalProvider,
@@ -2310,6 +1671,7 @@ let __watchUsable = false;
 let __watchedHome = '';
 let __watchers = [];
 let __lastProbe = null;
+let __lastProbeMonoNs = null;
 const __SHORT_CIRCUIT_TTL_MS = 30000;
 
 function __expandHome(p) {
@@ -2360,10 +1722,11 @@ const __probeCtx = {
       gen: token ? token.gen : __changeGen,
       at: Date.now(),
     };
+    __lastProbeMonoNs = process.hrtime.bigint();
   },
   tryShortCircuit: function(input) {
     if (!__watchUsable || __lastProbe === null || !input || !input.previousFingerprint) return null;
-    if (Date.now() - __lastProbe.at > __SHORT_CIRCUIT_TTL_MS) return null;
+    if (__lastProbeMonoNs === null || Number(process.hrtime.bigint() - __lastProbeMonoNs) / 1e6 > __SHORT_CIRCUIT_TTL_MS) return null;
     if (__lastProbe.gen !== __changeGen) return null;
     if (__lastProbe.inputKey !== __inputKey(input)) return null;
     if (__lastProbe.fingerprint !== input.previousFingerprint) return null;
@@ -2763,14 +2126,19 @@ function findSessionFile(sessionsDir, sessionId) {
   let rootReal;
   try { rootReal = fs.realpathSync(sessionsDir); } catch { return null; }
   let wsDirs;
-  try { wsDirs = fs.readdirSync(rootReal, { withFileTypes: true }); } catch { return null; }
+  try { wsDirs = fs.readdirSync(rootReal).sort(); } catch { return null; }
   for (const ws of wsDirs) {
-    if (!ws.isDirectory()) continue;
-    const base = path.join(rootReal, ws.name, sessionId);
-    for (const name of ['session.v4.jsonl.zstd', 'session.v4.jsonl', 'session.jsonl']) {
-      const candidate = path.join(base, name);
+    if (ws.startsWith('.')) continue;
+    const base = path.join(rootReal, ws, sessionId);
+    let entries;
+    try { entries = fs.readdirSync(base); } catch { continue; }
+    // Same version-agnostic ordering as locateSessionFile.
+    const jsonl = entries.filter(f => /^session\.v\d+\.jsonl(?:\.zstd)?$/.test(f) || f.endsWith('.jsonl') || f.endsWith('.jsonl.zstd'));
+    if (jsonl.length === 0) continue;
+    jsonl.sort().reverse();
+    for (const name of jsonl) {
       try {
-        const realCand = fs.realpathSync(candidate);
+        const realCand = fs.realpathSync(path.join(base, name));
         if (!isInside(rootReal, realCand)) continue;
         const st = fs.statSync(realCand);
         if (st.isFile() && st.size <= 64 * 1024 * 1024) {
@@ -2928,152 +2296,273 @@ const REMOTE_PROMPT_IMAGE_TYPES = new Set<RemotePromptImageMediaType>([
   'image/gif',
 ])
 export function satisfiesDshVersionRange(version: string, range: string): boolean {
-  type Ver = { major: number; minor: number; patch: number; pre: string[] | null }
-  type PartialVer = { parts: Array<number | null>; pre: string[] | null }
-  const parseFull = (raw: string): Ver | null => {
-    const m = String(raw).trim().replace(/^[=v]+/, '').match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/)
-    if (m === null) return null
-    return {
-      major: Number(m[1]),
-      minor: Number(m[2]),
-      patch: Number(m[3]),
-      pre: m[4] === undefined || m[4] === '' ? null : m[4].split('.'),
-    }
+  if (typeof version !== 'string' || typeof range !== 'string') return false
+  const MAX_LEN = 256
+  const MAX_SAFE = Number.MAX_SAFE_INTEGER || 9007199254740991
+  const MAX_BUILD = 250
+  const safe = (v: string): string => v.split('\\s*').join('\\s{0,1}').split('\\s+').join('\\s{1,1}')
+    .split('\\d*').join('\\d{0,' + MAX_LEN + '}').split('\\d+').join('\\d{1,' + MAX_LEN + '}')
+    .split('[a-zA-Z0-9-]*').join('[a-zA-Z0-9-]{0,' + MAX_BUILD + '}')
+    .split('[a-zA-Z0-9-]+').join('[a-zA-Z0-9-]{1,' + MAX_BUILD + '}')
+  const NID = '0|[1-9]\\d*'
+  const NID_L = '\\d+'
+  const NNID = '\\d*[a-zA-Z-][a-zA-Z0-9-]*'
+  const PID = '(?:' + NNID + '|' + NID + ')'
+  const PID_L = '(?:' + NNID + '|' + NID_L + ')'
+  const MV = '(' + NID + ')\\.(' + NID + ')\\.(' + NID + ')'
+  const MV_L = '(' + NID_L + ')\\.(' + NID_L + ')\\.(' + NID_L + ')'
+  const PRE = '(?:-(' + PID + '(?:\\.' + PID + ')*))'
+  const PRE_LOOSE = '(?:-?(' + PID_L + '(?:\\.' + PID_L + ')*))'
+  const BID = '[a-zA-Z0-9-]+'
+  const BLD = '(?:\\+(' + BID + ')(?:\\.' + BID + ')*)'
+  const FP = 'v?' + MV + PRE + '?' + BLD + '?'
+  const LP = '[v=\\s]*' + MV_L + PRE_LOOSE + '?' + BLD + '?'
+  const XI = NID + '|x|X|\\*'
+  const XIP = '[v=\\s]*(' + XI + ')(?:\\.(' + XI + ')(?:\\.(' + XI + ')(?:' + PRE + ')?' + BLD + '?)?)?'
+  const GTLT = '((?:<|>)?=?)'
+  const re = (src: string, g = false): RegExp => new RegExp(safe(src), g ? 'g' : '')
+  const R_FULL = re('^' + FP + '$')
+  const R_XR = re('^' + GTLT + '\\s*' + XIP + '$')
+  const R_TI = re('^(?:~>?)' + XIP + '$')
+  const R_CA = re('^\\^' + XIP + '$')
+  const R_CMP = re('^' + GTLT + '\\s*(' + FP + ')$|^$')
+  const R_HY = re('^\\s*(' + XIP + ')\\s+-\\s+(' + XIP + ')\\s*$')
+  const R_STAR = re('(<|>)?=?\\s*\\*', false)
+  const R_GTE0 = re('^\\s*>=\\s*0\\.0\\.0-0\\s*$')
+  const R_BLD = re(BLD, true)
+  const R_BLD_ONE = re(BLD, false)
+  const R_CTRIM = re('(\\s*)' + GTLT + '\\s*(' + LP + '|' + XIP + ')', true)
+  const R_TTRIM = re('(\\s*)(?:~>?)\\s+', true)
+  const R_CATRIM = re('(\\s*)\\^\\s+', true)
+  type ParsedVer = { major: number; minor: number; patch: number; pre: Array<string | number>; norm: string }
+  type Comp = { op: string; any: boolean; ver: ParsedVer | null; value: string }
+  const isX = (id: string | number | undefined): boolean => !id || String(id).toLowerCase() === 'x' || id === '*'
+  const cmpId = (a: string | number, b: string | number): number => {
+    if (typeof a === 'number' && typeof b === 'number') return a === b ? 0 : a < b ? -1 : 1
+    const an = /^[0-9]+$/.test(String(a)), bn = /^[0-9]+$/.test(String(b))
+    let x: string | number = a, y: string | number = b
+    if (an && bn) { x = Number(a); y = Number(b); }
+    if (x === y) return 0
+    if (an && !bn) return -1
+    if (bn && !an) return 1
+    return x < y ? -1 : 1
   }
-  const parsePartial = (raw: string): PartialVer | null => {
-    const text = String(raw).trim().replace(/^[=v]+/, '')
-    const m = text.match(/^(\d+|[xX*])(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/)
-    if (m === null) return null
-    const parts: Array<number | null> = []
-    for (const piece of [m[1], m[2], m[3]]) {
-      parts.push(piece === undefined || piece === 'x' || piece === 'X' || piece === '*' ? null : Number(piece))
-    }
-    if (parts[0] === null) {
-      if (m[4] !== undefined) return null
-      return { parts: [null, null, null], pre: null }
-    }
-    let wild = false
-    for (let i = 0; i < 3; i += 1) {
-      if (parts[i] === null) wild = true
-      else if (wild) parts[i] = null
-    }
-    if (parts[2] === null && m[4] !== undefined) return null
-    return { parts, pre: m[4] === undefined || m[4] === '' ? null : m[4].split('.') }
+  const parseVer = (raw: string): ParsedVer | null => {
+    if (typeof raw !== 'string' || raw.length > MAX_LEN) return null
+    const m = raw.trim().match(R_FULL)
+    if (!m) return null
+    const major = +m[1], minor = +m[2], patch = +m[3]
+    if (major > MAX_SAFE || minor > MAX_SAFE || patch > MAX_SAFE) return null
+    const pre = !m[4] ? [] : m[4].split('.').map((id) => {
+      if (/^[0-9]+$/.test(id)) { const n = +id; if (n >= 0 && n < MAX_SAFE) return n; }
+      return id
+    })
+    let norm = major + '.' + minor + '.' + patch
+    if (pre.length) norm += '-' + pre.map(String).join('.')
+    return { major, minor, patch, pre, norm }
   }
-  const compare = (a: Ver, b: Ver): number => {
-    for (const key of ['major', 'minor', 'patch'] as const) {
-      if (a[key] !== b[key]) return a[key] < b[key] ? -1 : 1
-    }
-    if (a.pre === null && b.pre === null) return 0
-    if (a.pre === null) return 1
-    if (b.pre === null) return -1
-    const len = Math.max(a.pre.length, b.pre.length)
-    for (let i = 0; i < len; i += 1) {
-      const x = a.pre[i]
-      const y = b.pre[i]
-      if (x === undefined) return -1
+  const compare = (a: ParsedVer, b: ParsedVer): number => {
+    if (a.norm === b.norm) return 0
+    if (a.major !== b.major) return a.major < b.major ? -1 : 1
+    if (a.minor !== b.minor) return a.minor < b.minor ? -1 : 1
+    if (a.patch !== b.patch) return a.patch < b.patch ? -1 : 1
+    const ap = a.pre.length > 0, bp = b.pre.length > 0
+    if (ap && !bp) return -1
+    if (!ap && bp) return 1
+    if (!ap && !bp) return 0
+    let i = 0
+    while (true) {
+      const x = a.pre[i], y = b.pre[i]
+      if (x === undefined && y === undefined) return 0
       if (y === undefined) return 1
-      if (x === y) continue
-      const nx = /^\d+$/.test(x)
-      const ny = /^\d+$/.test(y)
-      if (nx && ny) return Number(x) < Number(y) ? -1 : 1
-      if (nx) return -1
-      if (ny) return 1
-      return x < y ? -1 : 1
+      if (x === undefined) return -1
+      if (x !== y) return cmpId(x, y)
+      i++
     }
-    return 0
   }
-  const floorOf = (p: PartialVer, zeroPre: boolean): Ver => ({
-    major: p.parts[0] === null ? 0 : p.parts[0],
-    minor: p.parts[1] === null ? 0 : p.parts[1],
-    patch: p.parts[2] === null ? 0 : p.parts[2],
-    pre: zeroPre ? ['0'] : p.pre,
-  })
-  const ceilingOf = (p: PartialVer): Ver | null => {
-    if (p.parts[0] === null) return null
-    if (p.parts[1] === null) return { major: p.parts[0] + 1, minor: 0, patch: 0, pre: ['0'] }
-    if (p.parts[2] === null) return { major: p.parts[0], minor: p.parts[1] + 1, patch: 0, pre: ['0'] }
-    return { major: p.parts[0], minor: p.parts[1], patch: p.parts[2] + 1, pre: ['0'] }
-  }
-  const matchAtom = (cmp: Ver, op: string, partial: PartialVer): boolean => {
-    const full = partial.parts[2] !== null
-    if (partial.parts[0] === null) return op !== '<' && op !== '>'
-    const floor = floorOf(partial, !full)
-    if (full) {
-      const c = compare(cmp, floor)
-      if (op === '>=') return c >= 0
-      if (op === '>') return c > 0
-      if (op === '<=') return c <= 0
-      if (op === '<') return c < 0
-      if (op === '^') {
-        if (c < 0) return false
-        const major = floor.major
-        const minor = floor.minor
-        const upper: Ver = major > 0
-          ? { major: major + 1, minor: 0, patch: 0, pre: ['0'] }
-          : minor > 0
-            ? { major: 0, minor: minor + 1, patch: 0, pre: ['0'] }
-            : { major: 0, minor: 0, patch: floor.patch + 1, pre: ['0'] }
-        return compare(cmp, upper) < 0
-      }
-      if (op === '~') {
-        if (c < 0) return false
-        return compare(cmp, { major: floor.major, minor: floor.minor + 1, patch: 0, pre: ['0'] }) < 0
-      }
-      return c === 0
-    }
-    const ceiling = ceilingOf(partial)
-    if (op === '>=') return compare(cmp, floor) >= 0
-    if (op === '>') return ceiling === null ? false : compare(cmp, ceiling) >= 0
-    if (op === '<') return compare(cmp, floor) < 0
-    if (op === '<=') return ceiling === null ? true : compare(cmp, ceiling) < 0
-    if (op === '^') {
-      if (compare(cmp, floor) < 0) return false
-      const major = partial.parts[0] as number
-      const minor = partial.parts[1]
-      let upper: Ver
-      if (major > 0) upper = { major: major + 1, minor: 0, patch: 0, pre: ['0'] }
-      else if (minor === null) upper = { major: 1, minor: 0, patch: 0, pre: ['0'] }
-      else if (minor > 0) upper = { major: 0, minor: minor + 1, patch: 0, pre: ['0'] }
-      else upper = { major: 0, minor: 1, patch: 0, pre: ['0'] }
-      return compare(cmp, upper) < 0
-    }
-    if (op === '~') {
-      if (compare(cmp, floor) < 0) return false
-      const upper: Ver = partial.parts[1] === null
-        ? { major: (partial.parts[0] as number) + 1, minor: 0, patch: 0, pre: ['0'] }
-        : { major: partial.parts[0] as number, minor: partial.parts[1] + 1, patch: 0, pre: ['0'] }
-      return compare(cmp, upper) < 0
-    }
-    return ceiling === null ? true : compare(cmp, floor) >= 0 && compare(cmp, ceiling) < 0
-  }
-  const cleanRange = String(range).replace(/,/g, ' ').trim()
-  if (cleanRange === '') return true
-  const parsedVersion = parseFull(version)
-  if (parsedVersion === null) return false
-  const evalClause = (clause: string): boolean => {
-    const text = clause.trim()
-    if (text === '') return true
-    const hyphen = text.match(/^(\S+)\s+-\s+(\S+)$/)
-    if (hyphen !== null) {
-      const low = parsePartial(hyphen[1]!)
-      const high = parsePartial(hyphen[2]!)
-      if (low === null || high === null) return false
-      if (compare(parsedVersion, floorOf(low, true)) < 0) return false
-      if (high.parts[0] === null) return true
-      return compare(parsedVersion, ceilingOf(high)!) < 0
-    }
-    const normalized = text.replace(/(>=|<=|>|<|=|\^|~)\s+/g, '$1')
-    return normalized.split(/\s+/).filter(Boolean).every((token) => {
-      const m = token.match(/^(>=|<=|>|<|=|\^|~)?(.*)$/)
-      if (m === null) return false
-      const partial = parsePartial(m[2] ?? '')
-      if (partial === null) return false
-      return matchAtom(parsedVersion, m[1] ?? '', partial)
+  const replaceTilde = (comp: string): string => {
+    return comp.replace(R_TI, (_s: string, M: string, m: string, p: string, pr: string) => {
+      if (isX(M)) return ''
+      if (isX(m)) return '>=' + M + '.0.0-0 <' + (+M + 1) + '.0.0-0'
+      if (isX(p)) return '>=' + M + '.' + m + '.0-0 <' + M + '.' + (+m + 1) + '.0-0'
+      if (pr) return '>=' + M + '.' + m + '.' + p + '-' + pr + ' <' + M + '.' + (+m + 1) + '.0-0'
+      return '>=' + M + '.' + m + '.' + p + ' <' + M + '.' + (+m + 1) + '.0-0'
     })
   }
-  return cleanRange.split('||').some(evalClause)
+  const replaceCaret = (comp: string): string => {
+    return comp.replace(R_CA, (_s: string, M: string, m: string, p: string, pr: string) => {
+      if (isX(M)) return ''
+      if (isX(m)) return '>=' + M + '.0.0-0 <' + (+M + 1) + '.0.0-0'
+      if (isX(p)) {
+        if (M === '0') return '>=' + M + '.' + m + '.0-0 <' + M + '.' + (+m + 1) + '.0-0'
+        return '>=' + M + '.' + m + '.0-0 <' + (+M + 1) + '.0.0-0'
+      }
+      if (pr) {
+        if (M === '0') {
+          if (m === '0') return '>=' + M + '.' + m + '.' + p + '-' + pr + ' <' + M + '.' + m + '.' + (+p + 1) + '-0'
+          return '>=' + M + '.' + m + '.' + p + '-' + pr + ' <' + M + '.' + (+m + 1) + '.0-0'
+        }
+        return '>=' + M + '.' + m + '.' + p + '-' + pr + ' <' + (+M + 1) + '.0.0-0'
+      }
+      if (M === '0') {
+        if (m === '0') return '>=' + M + '.' + m + '.' + p + ' <' + M + '.' + m + '.' + (+p + 1) + '-0'
+        return '>=' + M + '.' + m + '.' + p + ' <' + M + '.' + (+m + 1) + '.0-0'
+      }
+      return '>=' + M + '.' + m + '.' + p + ' <' + (+M + 1) + '.0.0-0'
+    })
+  }
+  const replaceXRange = (comp: string): string => {
+    return comp.trim().replace(R_XR, (ret: string, op: string, M: string, m0: string, p0: string, pr: string) => {
+      let gtlt = op, m: string | number | undefined = m0, p: string | number | undefined = p0
+      if ((isX(M) && !isX(m0)) || (isX(m0) && p0 && !isX(p0))) return comp
+      const xM = isX(M)
+      const xm = xM || isX(m0)
+      const xp = xm || isX(p0)
+      const anyX = xp
+      if (gtlt === '=' && anyX) gtlt = ''
+      pr = '-0'
+      if (xM) return (gtlt === '>' || gtlt === '<') ? '<0.0.0-0' : '*'
+      if (gtlt && anyX) {
+        if (xm) m = 0
+        p = 0
+        if (gtlt === '>') {
+          gtlt = '>='
+          if (xm) { M = String(+M + 1); m = 0; p = 0; } else { m = Number(m) + 1; p = 0; }
+        } else if (gtlt === '<=') {
+          gtlt = '<'
+          if (xm) M = String(+M + 1); else m = Number(m) + 1
+        }
+        if (gtlt === '<') pr = '-0'
+        return gtlt + String(M) + '.' + String(m) + '.' + String(p) + pr
+      }
+      if (xm) return '>=' + M + '.0.0' + pr + ' <' + (+M + 1) + '.0.0-0'
+      if (xp) return '>=' + M + '.' + String(m0) + '.0' + pr + ' <' + M + '.' + (+Number(m0) + 1) + '.0-0'
+      return ret
+    })
+  }
+  const mapTokens = (comp: string, fn: (c: string) => string): string => comp.trim().split(/\s+/).map(fn).join(' ')
+  const parseComparator = (comp: string): string => {
+    comp = comp.replace(R_BLD_ONE, '')
+    comp = mapTokens(comp, replaceCaret)
+    comp = mapTokens(comp, replaceTilde)
+    comp = mapTokens(comp, replaceXRange)
+    comp = comp.trim().replace(R_STAR, '')
+    return comp
+  }
+  const parseComp = (comp: string): Comp => {
+    comp = comp.trim().split(/\s+/).join(' ')
+    const m = comp.match(R_CMP)
+    if (!m) throw new Error('Invalid comparator')
+    let op = m[1] !== undefined ? m[1] : ''
+    if (op === '=') op = ''
+    if (!m[2]) return { op: '', any: true, ver: null, value: '' }
+    const ver = parseVer(m[2])
+    if (!ver) throw new Error('Invalid semver')
+    return { op, any: false, ver, value: op + ver.norm }
+  }
+  const hyphenReplace = (_m0: string, from: string, fM: string, fm: string, fp: string, fpr: string, _fb: string, to: string, tM: string, tm: string, tp: string, tpr: string): string => {
+    let f: string, t: string
+    if (isX(fM)) f = ''
+    else if (isX(fm)) f = '>=' + fM + '.0.0-0'
+    else if (isX(fp)) f = '>=' + fM + '.' + fm + '.0-0'
+    else if (fpr) f = '>=' + from
+    else f = '>=' + from + '-0'
+    if (isX(tM)) t = ''
+    else if (isX(tm)) t = '<' + (+tM + 1) + '.0.0-0'
+    else if (isX(tp)) t = '<' + tM + '.' + (+Number(tm) + 1) + '.0-0'
+    else if (tpr) t = '<=' + tM + '.' + tm + '.' + tp + '-' + tpr
+    else t = '<' + tM + '.' + tm + '.' + (+Number(tp) + 1) + '-0'
+    return (f + ' ' + t).trim()
+  }
+  const parseRange = (range: string): Comp[] => {
+    range = range.replace(R_BLD, '')
+    range = range.replace(R_HY, hyphenReplace)
+    range = range.replace(R_CTRIM, '$1$2$3')
+    range = range.replace(R_TTRIM, '$1~')
+    range = range.replace(R_CATRIM, '$1^')
+    const list = range.split(' ').map(parseComparator).join(' ').split(/\s+/).map((c: string) => c.trim().replace(R_GTE0, ''))
+    const map = new Map()
+    for (const c of list.map(parseComp)) {
+      if (c.value === '<0.0.0-0') return [c]
+      map.set(c.value, c)
+    }
+    if (map.size > 1 && map.has('')) map.delete('')
+    return Array.from(map.values())
+  }
+  const testComp = (c: Comp, ver: ParsedVer): boolean => {
+    if (c.any || c.ver === null) return true
+    const cmp = compare(ver, c.ver)
+    if (c.op === '>=') return cmp >= 0
+    if (c.op === '>') return cmp > 0
+    if (c.op === '<=') return cmp <= 0
+    if (c.op === '<') return cmp < 0
+    return cmp === 0
+  }
+  try {
+    const ver = parseVer(version)
+    if (!ver) return false
+    const raw = range.trim().replace(/\s+/g, ' ')
+    let set = raw.split('||').map((r: string) => parseRange(r.trim())).filter((c: Comp[]) => c.length > 0)
+    if (!set.length) return false
+    if (set.length > 1) {
+      const first = set[0]
+      set = set.filter(c => c[0].value !== '<0.0.0-0')
+      if (!set.length) set = [first]
+      else if (set.length > 1) {
+        for (const c of set) {
+          if (c.length === 1 && c[0].value === '') { set = [c]; break; }
+        }
+      }
+    }
+    for (const s of set) {
+      let ok = true
+      for (const c of s) { if (!testComp(c, ver)) { ok = false; break; } }
+      if (ok) return true
+    }
+    return false
+  } catch {
+    return false
+  }
 }
+
+const SCRIPT_PROC_IDENTITY = String.raw`function pidStartOf(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    const raw = fs.readFileSync('/proc/' + pid + '/stat', 'utf8');
+    const close = raw.lastIndexOf(')');
+    if (close < 0) return null;
+    const fields = raw.slice(close + 1).trim().split(/\s+/);
+    return fields.length > 19 && fields[19] ? fields[19] : null;
+  } catch {
+    return null;
+  }
+}
+function pidIdentityAlive(pid, expectedStart) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  let alive = false;
+  try { process.kill(pid, 0); alive = true; } catch (err) { alive = !!(err && err.code === 'EPERM'); }
+  if (!alive) return false;
+  if (typeof expectedStart === 'string' && expectedStart !== '') {
+    const cur = pidStartOf(pid);
+    return cur !== null && cur === expectedStart;
+  }
+  return true;
+}`
+
+// Consume only a session-cancel marker targeting this session within the 5s startup window.
+const SCRIPT_SESSION_CANCEL_CHECK = String.raw`function consumeSessionCancel(dshHome, sessionId, startMs) {
+  if (typeof sessionId !== 'string' || sessionId === '') return false;
+  const dir = path.join(dshHome, 'dsh-ssh-turns', 'session-cancels');
+  const file = path.join(dir, crypto.createHash('sha256').update(sessionId).digest('hex') + '.json');
+  let raw;
+  try { raw = fs.readFileSync(file, 'utf8'); } catch { return false; }
+  let marker = null;
+  try { marker = JSON.parse(raw); } catch {}
+  const mine = marker && marker.sessionId === sessionId;
+  const fresh = Boolean(mine && typeof marker.requestedAt === 'number' && marker.requestedAt >= startMs - 5000);
+  try { fs.unlinkSync(file); } catch {}
+  return fresh;
+}`
 
 const SDK_PRESET_TURN_LAUNCHER_SOURCE = String.raw`
 const fs = require('node:fs');
@@ -3083,6 +2572,10 @@ const crypto = require('node:crypto');
 const cp = require('node:child_process');
 const readline = require('node:readline');
 const satisfiesDshVersionRange = ${satisfiesDshVersionRange.toString()};
+${SCRIPT_PROC_IDENTITY}
+${SCRIPT_SESSION_CANCEL_CHECK}
+
+const START_MS = Date.now();
 
 function expandHome(value) {
   if (!value) return value;
@@ -3262,8 +2755,10 @@ async function main() {
   if (!cfg.provider || !cfg.model) throw new Error('provider and model are required for sdk-preset turn');
   const dshHome = expandHome(cfg.dshHome || process.env.DSH_HOME || path.join(os.homedir(), '.dsh'));
   const sessionId = typeof cfg.sessionId === 'string' && cfg.sessionId !== '' ? cfg.sessionId : ('session-' + crypto.randomUUID());
-  writeRunStatus({ pid: process.pid, sessionId, startedAt: Date.now(), done: false });
-  if (runStatusPath && fs.existsSync(path.join(path.dirname(runStatusPath), 'cancel.json'))) {
+  const myStart = pidStartOf(process.pid);
+  writeRunStatus({ pid: process.pid, sessionId, startedAt: Date.now(), done: false, ...(myStart !== null ? { pidStart: myStart } : {}) });
+  const earlySessionCancel = consumeSessionCancel(dshHome, sessionId, START_MS);
+  if ((runStatusPath && fs.existsSync(path.join(path.dirname(runStatusPath), 'cancel.json'))) || earlySessionCancel) {
     writeRunStatus({ done: true, exitCode: 130, finishedAt: Date.now() });
     process.exit(130);
   }
@@ -3305,7 +2800,8 @@ async function main() {
       detached: process.platform !== 'win32',
       stdio: ['pipe', 'pipe', 'pipe'],
     });
-    writeRunStatus({ childPid: child.pid || null });
+    const childStart = child.pid ? pidStartOf(child.pid) : null;
+    writeRunStatus({ childPid: child.pid || null, ...(childStart !== null ? { childStart } : {}) });
 
     let stderrTail = '';
     child.stderr.setEncoding('utf8');
@@ -3446,6 +2942,7 @@ async function main() {
     }
     if (contentBlocks.length === 0) throw new Error('prompt cannot be empty');
     await rpc('session/prompt', { sessionId, contentBlocks });
+    emitLine({ type: 'prompt_accepted', sessionId });
     let waitError = '';
     try {
       await rpc('session/wait', { sessionId });
@@ -3548,6 +3045,9 @@ const path = require('node:path');
 const cp = require('node:child_process');
 const crypto = require('node:crypto');
 
+${SCRIPT_SESSION_CANCEL_CHECK}
+
+const START_MS = Date.now();
 const LAUNCHER_SOURCE = Buffer.from('__LAUNCHER_B64__', 'base64').toString('utf8');
 
 function expandHome(value) {
@@ -3602,7 +3102,8 @@ async function main() {
     done: false,
     sessionId: typeof cfg.sessionId === 'string' && cfg.sessionId !== '' ? cfg.sessionId : null,
   });
-  if (fs.existsSync(cancelMarkerPath)) {
+  const earlySessionCancel = consumeSessionCancel(dshHome, typeof cfg.sessionId === 'string' ? cfg.sessionId : '', START_MS);
+  if (fs.existsSync(cancelMarkerPath) || earlySessionCancel) {
     fs.writeFileSync(statusPath, JSON.stringify({ pid: 0, runId, startedAt: Date.now(), done: true, exitCode: 130, finishedAt: Date.now() }), { mode: 0o600 });
     process.exitCode = 130;
     return;
@@ -3710,10 +3211,7 @@ const home = expand(cfg.dshHome || '') || process.env.DSH_HOME || path.join(os.h
 const rootDir = path.join(home, 'dsh-ssh-turns');
 const now = Date.now();
 const active = [];
-function pidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; } catch (err) { return !!(err && err.code === 'EPERM'); }
-}
+${SCRIPT_PROC_IDENTITY}
 function readStatus(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
 }
@@ -3734,7 +3232,7 @@ try {
     const status = readStatus(statusFile);
     const done = !!(status && status.done === true);
     const pid = status ? Number(status.pid) : 0;
-    const alive = pidAlive(pid);
+    const alive = pidIdentityAlive(pid, status ? status.pidStart : null);
     const finishedAt = status && typeof status.finishedAt === 'number' ? status.finishedAt : st.mtimeMs;
     const expired = (done && now - finishedAt > 30 * 60 * 1000)
       || (!done && now - st.mtimeMs > 24 * 60 * 60 * 1000 && !alive);
@@ -3746,7 +3244,7 @@ try {
     if (!alive) {
       if (pid <= 0 && now - st.mtimeMs < 15 * 1000) continue;
       const fresh = readStatus(statusFile);
-      if (fresh && fresh.done !== true && !pidAlive(Number(fresh.pid))) {
+      if (fresh && fresh.done !== true && !pidIdentityAlive(Number(fresh.pid), fresh.pidStart)) {
         fresh.done = true;
         fresh.exitCode = typeof fresh.exitCode === 'number' ? fresh.exitCode : 1;
         fresh.finishedAt = now;
@@ -3760,6 +3258,14 @@ try {
     }
   }
 } catch {}
+try {
+  const scDir = path.join(rootDir, 'session-cancels');
+  for (const fn of fs.readdirSync(scDir)) {
+    if (!fn.endsWith('.json')) continue;
+    const fp = path.join(scDir, fn);
+    try { if (now - fs.statSync(fp).mtimeMs > 24 * 60 * 60 * 1000) fs.unlinkSync(fp); } catch {}
+  }
+} catch {}
 process.stdout.write(JSON.stringify({ ok: true, sessions: active }) + '\n');
 `
 
@@ -3767,6 +3273,7 @@ const REMOTE_TURN_CANCEL_SOURCE = String.raw`
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const cfg = __CONFIG_JSON__;
 function expand(p) {
   if (!p) return '';
@@ -3774,10 +3281,7 @@ function expand(p) {
   if (p.startsWith('~/')) return path.join(os.homedir(), p.slice(2));
   return p;
 }
-function pidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; } catch (err) { return !!(err && err.code === 'EPERM'); }
-}
+${SCRIPT_PROC_IDENTITY}
 function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 async function main() {
   const home = expand(cfg.dshHome || '') || process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
@@ -3786,6 +3290,21 @@ async function main() {
   const wantedSessionId = typeof cfg.sessionId === 'string' && cfg.sessionId !== '' ? cfg.sessionId : '';
   const signalled = [];
   const targets = [];
+  let markerWritten = false;
+  const nowMs = Date.now();
+  if (wantedSessionId !== '') {
+    try {
+      const scDir = path.join(rootDir, 'session-cancels');
+      fs.mkdirSync(scDir, { recursive: true, mode: 0o700 });
+      try { fs.chmodSync(scDir, 0o700); } catch {}
+      const markerFile = path.join(scDir, crypto.createHash('sha256').update(wantedSessionId).digest('hex') + '.json');
+      const tmpMarker = markerFile + '.tmp.' + process.pid;
+      fs.writeFileSync(tmpMarker, JSON.stringify({ sessionId: wantedSessionId, requestedAt: nowMs }), { mode: 0o600 });
+      try { fs.chmodSync(tmpMarker, 0o600); } catch {}
+      fs.renameSync(tmpMarker, markerFile);
+      markerWritten = true;
+    } catch {}
+  }
   try {
     for (const name of fs.readdirSync(rootDir)) {
       if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) continue;
@@ -3797,18 +3316,21 @@ async function main() {
       if (wantedRunId === '' && (wantedSessionId === '' || status.sessionId !== wantedSessionId)) continue;
       const pid = Number(status.pid);
       const childPid = Number(status.childPid);
+      const validPid = Number.isInteger(pid) && pid > 0 ? pid : 0;
       const validChild = Number.isInteger(childPid) && childPid > 0 ? childPid : 0;
       const cancelFile = path.join(rootDir, name, 'cancel.json');
-      try { fs.writeFileSync(cancelFile, JSON.stringify({ requestedAt: Date.now(), sessionId: status.sessionId || wantedSessionId || null }), { mode: 0o600 }); } catch {}
-      const runnerLive = pidAlive(pid);
-      const childLive = validChild > 0 && pidAlive(validChild);
+      try { fs.writeFileSync(cancelFile, JSON.stringify({ requestedAt: nowMs, sessionId: status.sessionId || wantedSessionId || null }), { mode: 0o600 }); markerWritten = true; } catch {}
+      const runnerLive = pidIdentityAlive(validPid, status.pidStart);
+      const childLive = validChild > 0 && pidIdentityAlive(validChild, status.childStart);
       if (!runnerLive && !childLive) continue;
       if (runnerLive) {
-        try { process.kill(pid, 'SIGTERM'); signalled.push(pid); } catch {}
+        try { process.kill(validPid, 'SIGTERM'); signalled.push(validPid); } catch {}
       } else if (childLive) {
-        signalled.push(validChild);
+        if (pidIdentityAlive(validChild, status.childStart)) {
+          try { process.kill(validChild, 'SIGTERM'); signalled.push(validChild); } catch {}
+        }
       }
-      targets.push({ pid, childPid: validChild });
+      targets.push({ pid: validPid, pidStart: typeof status.pidStart === 'string' ? status.pidStart : null, childPid: validChild, childStart: typeof status.childStart === 'string' ? status.childStart : null });
     }
   } catch {}
   if (wantedRunId !== '') {
@@ -3817,26 +3339,32 @@ async function main() {
     try {
       if (!fs.existsSync(cancelFile)) {
         fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
-        fs.writeFileSync(cancelFile, JSON.stringify({ requestedAt: Date.now(), sessionId: wantedSessionId || null }), { mode: 0o600 });
+        fs.writeFileSync(cancelFile, JSON.stringify({ requestedAt: nowMs, sessionId: wantedSessionId || null }), { mode: 0o600 });
       }
+      if (fs.existsSync(cancelFile)) markerWritten = true;
     } catch {}
   }
   if (targets.length > 0) {
     await sleep(1200);
     for (const target of targets) {
-      if (target.childPid > 0 && pidAlive(target.childPid)) {
+      if (target.childPid > 0 && pidIdentityAlive(target.childPid, target.childStart)) {
         try { process.kill(-target.childPid, 'SIGKILL'); } catch {}
-        try { process.kill(target.childPid, 'SIGKILL'); } catch {}
+        if (pidIdentityAlive(target.childPid, target.childStart)) {
+          try { process.kill(target.childPid, 'SIGKILL'); } catch {}
+        }
       }
-      if (pidAlive(target.pid)) { try { process.kill(target.pid, 'SIGKILL'); } catch {} }
+      if (target.pid > 0 && pidIdentityAlive(target.pid, target.pidStart)) {
+        try { process.kill(target.pid, 'SIGKILL'); } catch {}
+      }
     }
   }
-  process.stdout.write(JSON.stringify({ ok: true, signalled }) + '\n');
+  process.stdout.write(JSON.stringify({ ok: true, signalled, markerWritten }) + '\n');
 }
 main().catch(() => {
-  process.stdout.write(JSON.stringify({ ok: false, signalled: [] }) + '\n');
+  process.stdout.write(JSON.stringify({ ok: false, signalled: [], markerWritten: false }) + '\n');
 });
 `
+
 export function buildRemoteTurnCommand(input: RemoteTurnCommandInput): string {
   normalizeRemoteTurnInput(input)
   const runnerB64 = Buffer.from(SDK_PRESET_TURN_LAUNCHER_SOURCE, 'utf8').toString('base64')

@@ -72,9 +72,32 @@ export interface SshLedgerTrimOptions {
  */
 function boundText(text: string, max: number): string {
   if (text.length <= max) return text
-  const characters = Array.from(text)
-  if (characters.length <= max) return text
-  return characters.slice(0, max).join('')
+  let limit = 0
+  if (!Number.isNaN(max)) {
+    const end = Math.trunc(max)
+    if (end < 0) {
+      let total = 0
+      let index = 0
+      while (index < text.length) {
+        const code = text.charCodeAt(index)
+        const paired = code >= 0xd800 && code <= 0xdbff && index + 1 < text.length
+          && text.charCodeAt(index + 1) >= 0xdc00 && text.charCodeAt(index + 1) <= 0xdfff
+        index += paired ? 2 : 1
+        total += 1
+      }
+      limit = Math.max(0, total + end)
+    } else {
+      limit = end
+    }
+  }
+  let out = ''
+  let count = 0
+  for (const ch of text) {
+    if (count >= limit) break
+    out += ch
+    count += 1
+  }
+  return out
 }
 
 /**
@@ -135,14 +158,6 @@ function boundPending(pending: SshPendingInstruction): SshPendingInstruction {
   return bounded
 }
 
-function jsonBytes(value: unknown): number {
-  return new TextEncoder().encode(JSON.stringify(value)).length
-}
-
-export function sshLedgerPayloadBytes(payload: SshLedgerPayload): number {
-  return jsonBytes(payload)
-}
-
 /**
  * Trim loss is ordered: bound text, drop oldest history, strip active-run text, drop
  * the active run and target, then finally the pending instruction. When `maxBytes`
@@ -155,54 +170,57 @@ export function trimSshLedgerPayload(payload: SshLedgerPayload, options: SshLedg
   const cappedHistory = initialHistory.length > maxHistory ? initialHistory.slice(initialHistory.length - maxHistory) : initialHistory
   const initialActiveRun = payload.activeRun === undefined ? undefined : boundRun(payload.activeRun)
   const initialTarget = payload.target
-  let history = [...cappedHistory]
+  let history: SshRunRecord[] = [...cappedHistory]
   let activeRun = initialActiveRun
   let target = initialTarget
   let pending = payload.pending === undefined ? undefined : boundPending(payload.pending)
 
-  const build = (): SshLedgerPayload => {
-    const next: SshLedgerPayload = { version: SSH_LEDGER_VERSION, updatedAt: payload.updatedAt, history }
+  const encoder = new TextEncoder()
+  const measure = (value: unknown): number => encoder.encode(JSON.stringify(value)).length
+
+  const build = (records: SshRunRecord[]): SshLedgerPayload => {
+    const next: SshLedgerPayload = { version: SSH_LEDGER_VERSION, updatedAt: payload.updatedAt, history: records }
     if (target !== undefined) next.target = target
     if (activeRun !== undefined) next.activeRun = activeRun
     if (pending !== undefined) next.pending = pending
     return next
   }
 
-  const shrink = (budget: number): SshLedgerPayload => {
-    let candidate = build()
-    while (jsonBytes(candidate) >= budget) {
-      if (history.length > 0) {
-        history = history.slice(1)
-        candidate = build()
+  const shrink = (budget: number): { value: SshLedgerPayload; bytes: number } => {
+    const source = history
+    let from = 0
+    let candidate = build(source)
+    let bytes = measure(candidate)
+    while (bytes >= budget) {
+      if (from < source.length) {
+        // Removing the first array element drops its bytes plus one comma separator when others remain.
+        bytes -= measure(source[from]) + (source.length - from > 1 ? 1 : 0)
+        from += 1
         continue
       }
       if (activeRun !== undefined && (activeRun.branch !== undefined || activeRun.summary !== undefined || activeRun.error !== undefined)) {
         activeRun = stripRunText(activeRun)
-        candidate = build()
-        continue
-      }
-      if (activeRun !== undefined) {
+      } else if (activeRun !== undefined) {
         activeRun = undefined
-        candidate = build()
-        continue
-      }
-      if (target !== undefined) {
+      } else if (target !== undefined) {
         target = undefined
-        candidate = build()
-        continue
+      } else {
+        break
       }
-      break
+      candidate = build(source.slice(from))
+      bytes = measure(candidate)
     }
-    return candidate
+    const value = build(source.slice(from))
+    return { value, bytes: measure(value) }
   }
 
-  const candidate = shrink(maxBytes)
-  if (jsonBytes(candidate) < maxBytes || pending === undefined) return candidate
+  const first = shrink(maxBytes)
+  if (first.bytes < maxBytes || pending === undefined) return first.value
   pending = undefined
   history = [...cappedHistory]
   activeRun = initialActiveRun
   target = initialTarget
-  return shrink(maxBytes)
+  return shrink(maxBytes).value
 }
 
 /**

@@ -1,4 +1,4 @@
 # Bilingual-pair consistency record: the git blob hash of each side as of the
 # last confirmed-consistent state. Both languages carry equal authority.
-2026-12-18-ssh-persistent-remote-worker.md: 81cebbdb330beac4c5f1989420895688ff1fd5c8
-2026-12-18-ssh-persistent-remote-worker.zh.md: c04c56c78ea677ffdf1e88d8f18eaf7fd7883e16
+2026-12-18-ssh-persistent-remote-worker.md: 7aaa12ae18cc9aef3df0dd38678098d31b00cd31
+2026-12-18-ssh-persistent-remote-worker.zh.md: 18487a228e46533259d58dfb034c1f8d3efa4139

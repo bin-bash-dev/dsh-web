@@ -25,7 +25,7 @@ import {
 } from '../src/protocol.ts'
 
 describe('frozen route contract', () => {
-  it('operator serves exactly the twenty-five contract paths under the root-absolute prefix', () => {
+  it('operator serves exactly the twenty-six contract paths under the root-absolute prefix', () => {
     // Given the frozen contract plus the harness and native launch routes, When the route list is read, Then it is exactly those API paths.
     expect(DSH_AGENTS_API_PREFIX).toBe('/dsh-agents/api')
     expect([...DSH_AGENTS_ROUTE_PATHS]).toEqual([
@@ -58,6 +58,7 @@ describe('frozen route contract', () => {
       '/dsh-agents/api/native-mirror/configure',
       '/dsh-agents/api/native-mirror/switch',
       '/dsh-agents/api/native-mirror/status',
+      '/dsh-agents/api/native-mirror/close',
     ])
   })
 
@@ -196,6 +197,18 @@ describe('a refused draft names the field that failed', () => {
       reason: 'the description is 2001 characters and the cap is 2000',
     })
     expect(gateTeamRequestBody({ team: { name: 'A' } })).toEqual({ value: { team: { name: 'A' } } })
+  })
+
+  it('operator binds optional pet portraits by catalog id and clearing one omits the field', () => {
+    // Given a member and a Lead referencing installed pet ids, When gated, Then the references survive normalization.
+    expect(gateMemberDraft({ name: 'Reviewer', petId: 'starry-doll' })).toEqual({ value: { name: 'Reviewer', petId: 'starry-doll' } })
+    expect(gateTeamDraft({ name: 'Squad', leadPetId: 'whale-refined' })).toEqual({ value: { name: 'Squad', leadPetId: 'whale-refined' } })
+    // And clearing through a blank value removes the optional reference.
+    expect(gateMemberDraft({ name: 'Reviewer', petId: '   ' })).toEqual({ value: { name: 'Reviewer' } })
+    expect(gateTeamDraft({ name: 'Squad', leadPetId: '' })).toEqual({ value: { name: 'Squad' } })
+    // But a value that could never be a catalog id is refused before it reaches the ledger.
+    expect(gateMemberDraft({ name: 'Reviewer', petId: 'Bad Pet' })).toEqual({ reason: 'the pet id must be a lowercase catalog id' })
+    expect(gateTeamDraft({ name: 'Squad', leadPetId: '../whale' })).toEqual({ reason: 'the lead pet id must be a lowercase catalog id' })
   })
 })
 

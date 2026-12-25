@@ -14,6 +14,8 @@ packages/AGENTS.md 的全局/包级规则。
   `declare module` 重新声明（跨包禁止 value import，与家族卡片复用
   `plugins.bundle.config` 的做法一致）。宿主交付的 `PluginPageSubject`（`bundle` / `row` /
   `item`）是契约观察，不是 import。
+  Alpha 上 `plugins.detail.section`（list，`{ subject }`）与 `plugins.section.detail`（keyed，`key = section.id`，owner 含 `entryId` 与 `selectEntry`）是两个并存的槽，**不得互相替代**：`PluginUpdatePatch` 只留在 `plugins.detail.section`。
+- **插件页只贡献两个官方 `plugins.tab` 页签**：`builtin-plugins`（order 20）与 `agent-presets`（order 30）分别渲染内置插件与 Agent 预设视图。顶部页签已覆盖这两个入口，不要另行注册 `pluginSections` 分组、`plugins.section.detail` 详情或同名侧栏项。`plugins.item.preview` 是官方 `plugins.item` 内置项 hero 的 16:9 预览槽（本包无 `plugins.item` 注册，禁止强塞）。
 - **行 id 不与官方行重叠，`name` 保持恰好等于包名**：本包独立安装的行 id 是
   `ui-plugin-manager-update-check`；官方 `@deepseek-ai/dsh-web-app` 的 `ui-plugin-manager`
   归官方插件页（唯一注册 `sidebar.panellist` 的半区），两行必须并存——loader 同 id 后来者胜

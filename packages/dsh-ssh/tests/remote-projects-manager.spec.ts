@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { createServer } from 'node:net'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -10,6 +11,7 @@ import type { RemoteProjectsServerFrame, SshHostSummary } from '../src/protocol.
 import { RemoteProjectsConfigStore } from '../src/remote-projects/config-store.ts'
 import { RemoteProjectsManager, type RemoteProjectsManagerOptions } from '../src/remote-projects/manager.ts'
 import { ENVELOPE_PREFIX } from '../src/remote-projects/remote-scripts.ts'
+import { runPosixSh } from '../../../shared/testing/posix-shell.ts'
 
 const tempDirs: string[] = []
 
@@ -118,7 +120,7 @@ function seedOpenRemoteTurn(root: string, sessionId: string): { sessionPath: str
 function runLocalNodeScript(stdin: string | Buffer): Promise<StreamExecResult> {
   return new Promise((resolve, reject) => {
     const started = Date.now()
-    const child = spawn(process.execPath, ['-'], { stdio: ['pipe', 'pipe', 'pipe'] })
+    const child = spawn(process.execPath, ['-'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
     const out: Buffer[] = []
     const err: Buffer[] = []
     child.stdout.on('data', (c: Buffer) => out.push(c))
@@ -457,7 +459,7 @@ describe('RemoteProjectsManager discovery, caching, and streaming', () => {
     manager.dispose()
   })
 
-  it('operator sending a prompt to a running remote DSH host streams through the host bridge', async () => {
+  it.runIf(process.platform !== 'win32')('operator sending a prompt to a running remote DSH host streams through the host bridge', async () => {
     // Given a remote DSH home whose owning host exposes the turn socket
     const localState = makeTempDir('dsh-rp-host-local-')
     const remoteDsh = makeTempDir('dsh-rp-host-remote-')
@@ -569,7 +571,7 @@ describe('RemoteProjectsManager discovery, caching, and streaming', () => {
     }
   })
 
-  it('operator sending a prompt when the host bridge socket vanished falls back to an sdk-preset turn', async () => {
+  it.runIf(process.platform !== 'win32')('operator sending a prompt when the host bridge socket vanished falls back to an sdk-preset turn', async () => {
     // Given a snapshot that still advertised the host bridge and a socket command that reports unavailable
     const localState = makeTempDir('dsh-rp-fallback-local-')
     const remoteDsh = makeTempDir('dsh-rp-fallback-remote-')
@@ -749,7 +751,7 @@ it('operator watching an untitled active session receives tool-result backfills 
     manager.dispose()
   })
 
-  it('operator watching a remote turn whose host bridge died sees the session settle to idle without a log change', async () => {
+  it.runIf(process.platform !== 'win32')('operator watching a remote turn whose host bridge died sees the session settle to idle without a log change', async () => {
     // Given a synced device whose host bridge was alive and a session log holding an open turn
     const remoteDsh = makeTempDir('dsh-rp-orphan-remote-')
     const localState = makeTempDir('dsh-rp-orphan-local-')
@@ -777,6 +779,22 @@ it('operator watching an untitled active session receives tool-result backfills 
       const stdin = String(opts?.stdin ?? '')
       if (stdin.startsWith('const __INPUT__')) return runLocalNodeScript(stdin)
       if (stdin.startsWith('{"op":')) {
+        const request = JSON.parse(stdin) as { op?: string; sessionIds?: string[] }
+        if (request.op === 'session-states' && socketServer.listening) {
+          return {
+            success: true,
+            exitCode: 0,
+            timedOut: false,
+            cancelled: false,
+            stdout: Buffer.from(JSON.stringify({
+              type: 'session-states',
+              states: (request.sessionIds ?? []).map(sessionId => ({ sessionId, running: true })),
+            }) + '\n', 'utf8'),
+            stderr: '',
+            durationMs: 1,
+            truncated: false,
+          }
+        }
         return {
           success: false,
           exitCode: 42,
@@ -847,6 +865,86 @@ it('operator watching an untitled active session receives tool-result backfills 
       if (socketServer.listening) {
         await new Promise<void>(resolve => socketServer.close(() => resolve()))
       }
+    }
+  })
+
+  it.runIf(process.platform !== 'win32')('operator reusing an unchanged index still clears cached spinners when the live host reports stopped sessions', async () => {
+    // Given a cached open turn whose remote index fingerprint no longer changes
+    const remoteDsh = makeTempDir('dsh-rp-live-state-remote-')
+    const localState = makeTempDir('dsh-rp-live-state-local-')
+    const { sessionId } = seedFakeRemoteDshHome(remoteDsh)
+    seedOpenRemoteTurn(remoteDsh, sessionId)
+    let hostRunning = true
+    let stateQueries = 0
+    const socketPath = join(remoteDsh, 'dsh-ssh-host-turn.sock')
+    const socketServer = createServer((socket) => {
+      socket.setEncoding('utf8')
+      let buffer = ''
+      socket.on('data', (chunk: string) => {
+        buffer += chunk
+        if (!buffer.includes('\n')) return
+        try {
+          const request = JSON.parse(buffer.split('\n')[0]!) as { op?: string }
+          if (request.op === 'hello') socket.end(JSON.stringify({ type: 'ready', pid: 1 }) + '\n')
+          else if (request.op === 'list-presets') socket.end(JSON.stringify({ type: 'presets', presets: [] }) + '\n')
+          else socket.destroy()
+        } catch { socket.destroy() }
+      })
+    })
+    await new Promise<void>(resolve => socketServer.listen(socketPath, resolve))
+    const engine = new FakeSshEngine([hostSummary('lab1')], async (_alias, _command, opts) => {
+      const stdin = String(opts?.stdin ?? '')
+      if (stdin.startsWith('const __INPUT__')) return runLocalNodeScript(stdin)
+      if (stdin.startsWith('{"op":')) {
+        const request = JSON.parse(stdin) as { op?: string; sessionIds?: string[] }
+        if (request.op === 'session-states') {
+          stateQueries += 1
+          return {
+            success: true,
+            exitCode: 0,
+            timedOut: false,
+            cancelled: false,
+            stdout: Buffer.from(JSON.stringify({
+              type: 'session-states',
+              states: (request.sessionIds ?? []).map(id => ({ sessionId: id, running: hostRunning })),
+            }) + '\n', 'utf8'),
+            stderr: '',
+            durationMs: 1,
+            truncated: false,
+          }
+        }
+      }
+      if (opts?.stdin === undefined) {
+        return {
+          success: true,
+          exitCode: 0,
+          timedOut: false,
+          cancelled: false,
+          stdout: Buffer.from(JSON.stringify({ ok: true, sessions: [] }) + '\n', 'utf8'),
+          stderr: '',
+          durationMs: 1,
+          truncated: false,
+        }
+      }
+      throw new Error('unexpected remote command')
+    })
+    const store = new RemoteProjectsConfigStore(join(localState, 'projects.json'), join(localState, 'cache.json'))
+    store.patchDevice({ alias: 'lab1', enabled: true, dshHome: remoteDsh })
+    const manager = new RemoteProjectsManager(engine as unknown as SshEngine, { store })
+    try {
+      const running = await manager.syncDevice('lab1')
+      expect(running.projects[0]?.sessions.find(session => session.id === sessionId)?.running).toBe(true)
+
+      // When the host settles the turn without another session-file or projection-cache change
+      hostRunning = false
+      const stopped = await manager.syncDevice('lab1')
+
+      // Then the unchanged index cannot keep the cached summary spinning
+      expect(stopped.projects[0]?.sessions.find(session => session.id === sessionId)?.running).toBe(false)
+      expect(stateQueries).toBe(2)
+    } finally {
+      manager.dispose()
+      await new Promise<void>(resolve => socketServer.close(() => resolve()))
     }
   })
 
@@ -1266,16 +1364,25 @@ it('operator watching an untitled active session receives tool-result backfills 
     const localState = makeTempDir('dsh-rp-img-local-')
     const remoteDsh = makeTempDir('dsh-rp-img-remote-')
     const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR4nGM4YWODFTEMLQkAZZlQAVIPr1MAAAAASUVORK5CYII=', 'base64')
+    let remoteAccepts = true
     const captured: Array<{ command: string; stdin: string | Buffer | undefined }> = []
     const engine = new FakeSshEngine([hostSummary('lab-img')], async (_alias, command, opts) => {
       captured.push({ command, stdin: opts?.stdin })
       if (opts?.stdin !== undefined) {
+        const stdout = Buffer.from([
+          JSON.stringify({ type: 'session', sessionId: 'session-img-out', cwd: '/srv/img-app' }),
+          ...(remoteAccepts ? [JSON.stringify({ type: 'prompt_accepted', sessionId: 'session-img-out' })] : []),
+          JSON.stringify(remoteAccepts
+            ? { type: 'final', sessionId: 'session-img-out', reason: 'completed', text: 'ok' }
+            : { type: 'error', message: 'remote image admission failed' }),
+        ].join('\n') + '\n', 'utf8')
+        opts.onStdout?.(stdout)
         return {
           success: true,
           exitCode: 0,
           timedOut: false,
           cancelled: false,
-          stdout: Buffer.from(`${JSON.stringify({ type: 'session', sessionId: 'session-img-out', cwd: '/srv/img-app' })}\n${JSON.stringify({ type: 'final', sessionId: 'session-img-out', reason: 'completed', text: 'ok' })}\n`, 'utf8'),
+          stdout,
           stderr: '',
           durationMs: 1,
           truncated: false,
@@ -1298,6 +1405,7 @@ it('operator watching an untitled active session receives tool-result backfills 
     const receipt = manager.storePromptImage({ mediaType: 'image/png', data: png, name: 'shot.png' })
     expect(receipt.mediaType).toBe('image/png')
     expect(receipt.bytes).toBe(png.length)
+    expect(receipt.attachmentId).toBe(`sha256:${createHash('sha256').update(png).digest('hex')}`)
     expect(() => manager.storePromptImage({ mediaType: 'image/jpeg', data: png })).toThrow(/do not match/i)
     expect(() => manager.storePromptImage({ mediaType: 'image/png', data: Buffer.alloc(0) })).toThrow(/empty/i)
     const frames: RemoteProjectsServerFrame[] = []
@@ -1342,6 +1450,94 @@ it('operator watching an untitled active session receives tool-result backfills 
     expect(payload.config).toMatchObject({ cwd: '/srv/img-app', permissionMode: 'workspace-write', dshHome: remoteDsh })
     expect(frames.some(frame => frame.type === 'turn_done' && frame.ok)).toBe(true)
     expect(framesAfterSecond.some(frame => frame.type === 'error' && frame.requestId === 'req-img-2')).toBe(true)
+
+    // When a mirror waits for actual remote acceptance and the first attempt is refused before acceptance
+    const deferred = manager.storePromptImage({ mediaType: 'image/png', data: png, name: 'deferred.png' })
+    remoteAccepts = false
+    const refusedFrames: RemoteProjectsServerFrame[] = []
+    await manager.runRemoteTurn({
+      requestId: 'req-img-deferred-refused',
+      alias: 'lab-img',
+      cwd: '/srv/img-app',
+      sessionId: 'session-img-out',
+      prompt: '',
+      images: [deferred.id],
+      awaitRemoteAccept: true,
+    }, frame => refusedFrames.push(frame))
+    remoteAccepts = true
+    const acceptedFrames: RemoteProjectsServerFrame[] = []
+    await manager.runRemoteTurn({
+      requestId: 'req-img-deferred-accepted',
+      alias: 'lab-img',
+      cwd: '/srv/img-app',
+      sessionId: 'session-img-out',
+      prompt: '',
+      images: [deferred.id],
+      awaitRemoteAccept: true,
+    }, frame => acceptedFrames.push(frame))
+
+    // Then refusal emits no premature start and the same receipt remains available for the accepted retry
+    expect(refusedFrames.some(frame => frame.type === 'turn_started')).toBe(false)
+    expect(refusedFrames.some(frame => frame.type === 'turn_done' && !frame.ok)).toBe(true)
+    expect(acceptedFrames.filter(frame => frame.type === 'turn_started')).toHaveLength(1)
+    expect(acceptedFrames.some(frame => frame.type === 'turn_done' && frame.ok)).toBe(true)
+    const discarded = manager.storePromptImage({ mediaType: 'image/png', data: png })
+    expect(manager.discardPromptImage(discarded.id)).toBe(true)
+    expect(manager.discardPromptImage(discarded.id)).toBe(false)
+    const discardedFrames: RemoteProjectsServerFrame[] = []
+    await manager.runRemoteTurn({
+      requestId: 'req-img-discarded',
+      alias: 'lab-img',
+      cwd: '/srv/img-app',
+      prompt: '',
+      images: [discarded.id],
+    }, frame => discardedFrames.push(frame))
+    expect(discardedFrames.some(frame => frame.type === 'error' && /expired or unknown/.test(frame.error ?? ''))).toBe(true)
+    manager.dispose()
+  })
+
+  it('operator cancelling before remote acceptance keeps the receipt when a late admission arrives', async () => {
+    // Given a headless turn whose acceptance can be emitted after local cancellation
+    const localState = makeTempDir('dsh-rp-late-local-')
+    const remoteDsh = makeTempDir('dsh-rp-late-remote-')
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR4nGM4YWODFTEMLQkAZZlQAVIPr1MAAAAASUVORK5CYII=', 'base64')
+    let emit: ((chunk: Buffer) => void) | undefined
+    const engine = new FakeSshEngine([hostSummary('lab-late')], async (_alias, _command, opts) => {
+      emit = opts?.onStdout
+      return {
+        success: false,
+        exitCode: 1,
+        timedOut: false,
+        cancelled: true,
+        stdout: Buffer.alloc(0),
+        stderr: '',
+        durationMs: 1,
+        truncated: false,
+      }
+    })
+    const { manager } = setupManager(engine, localState, 'lab-late', remoteDsh)
+    const receipt = manager.storePromptImage({ mediaType: 'image/png', data: png })
+    let runId = ''
+    const frames: RemoteProjectsServerFrame[] = []
+    const running = manager.runRemoteTurn({
+      requestId: 'req-late-accept',
+      alias: 'lab-late',
+      cwd: '/srv/img-app',
+      sessionId: 'session-img-out',
+      prompt: '',
+      images: [receipt.id],
+      awaitRemoteAccept: true,
+      onRunId: id => { runId = id },
+    }, frame => frames.push(frame))
+    // When the attempt is cancelled before a stale prompt_accepted arrives
+    expect(runId).not.toBe('')
+    expect(manager.cancelTurn(runId)).toBe(true)
+    emit?.(Buffer.from(JSON.stringify({ type: 'prompt_accepted', sessionId: 'session-img-out' }) + '\n', 'utf8'))
+    await running
+    // Then no start is emitted and the cancelled attempt cannot consume the staged image
+    expect(frames.some(frame => frame.type === 'turn_started')).toBe(false)
+    const pending = (manager as unknown as { pendingPromptImages: Map<string, unknown> }).pendingPromptImages
+    expect(pending.has(receipt.id)).toBe(true)
     manager.dispose()
   })
 
@@ -1376,26 +1572,17 @@ it('operator watching an untitled active session receives tool-result backfills 
 })
 
 function runLocalShell(command: string): Promise<StreamExecResult> {
-  return new Promise((resolve, reject) => {
-    const started = Date.now()
-    const child = spawn('/bin/sh', ['-c', command], { stdio: ['ignore', 'pipe', 'pipe'] })
-    const out: Buffer[] = []
-    const err: Buffer[] = []
-    child.stdout.on('data', (c: Buffer) => out.push(c))
-    child.stderr.on('data', (c: Buffer) => err.push(c))
-    child.on('error', reject)
-    child.on('close', (code) => {
-      resolve({
-        success: code === 0,
-        exitCode: code,
-        timedOut: false,
-        cancelled: false,
-        stdout: Buffer.concat(out),
-        stderr: Buffer.concat(err).toString('utf8'),
-        durationMs: Date.now() - started,
-        truncated: false,
-      })
-    })
+  const started = Date.now()
+  const result = runPosixSh(command)
+  return Promise.resolve({
+    success: result.status === 0,
+    exitCode: result.status,
+    timedOut: false,
+    cancelled: false,
+    stdout: result.stdout,
+    stderr: result.stderr.toString('utf8'),
+    durationMs: Date.now() - started,
+    truncated: false,
   })
 }
 

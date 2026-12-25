@@ -5,8 +5,9 @@ import { parseModelPin } from '../core/model-pin.ts'
 import { AgentsLedger, AGENTS_LEDGER_FILE, AGENTS_LEDGER_LOCK_FILE, RUN_HISTORY_LIMIT, type AgentsLedgerData } from './ledger.ts'
 import { agentsHomeDirectory } from './home.ts'
 import { DescribeError, type SquadDescriber } from './describe.ts'
-import { listOfferedModelCatalog, preferredModelRoute } from './model-catalog.ts'
-import { listOfferedPresets, listOfferedWorkspaces, resolvePinnedPreset, type MemberRunGateway, type WorkspaceRegistryFace } from './run-gateway.ts'
+import { DiscoveryCache } from './discovery-cache.ts'
+import { loadOfferedModelCatalog, preferredModelRoute, type AgentsModelCatalog } from './model-catalog.ts'
+import { loadOfferedPresets, listOfferedWorkspaces, resolvePinnedPreset, workspaceRowDirectory, type MemberRunGateway, type WorkspaceRegistryFace } from './run-gateway.ts'
 import { harnessLeadPrompt, squadContextText, squadRunFor, teamAgentsContextText, type SquadHarnessInfo, type TeamHarnessInfo } from './squad.ts'
 import type { HarnessHostFace } from './harness-service.ts'
 import type { HarnessTurnOutcome } from './harness-driver.ts'
@@ -61,6 +62,7 @@ function describe(error: unknown): string {
 }
 
 const RUN_FAILURE_MAX_LENGTH = 2_000
+export const AGENTS_DISCOVERY_CACHE_TTL_MS = 30_000
 
 function boundFailure(text: string): string {
   return text.length <= RUN_FAILURE_MAX_LENGTH ? text : text.slice(0, RUN_FAILURE_MAX_LENGTH) + '...'
@@ -83,19 +85,25 @@ export class AgentsHostService {
   private readonly onSquadRun: ((run: RunRecord) => void) | undefined
   private readonly describer: SquadDescriber | undefined
   private readonly harness: HarnessHostFace | undefined
+  private readonly presetsCache: DiscoveryCache<readonly string[] | undefined>
+  private readonly catalogCache: DiscoveryCache<AgentsModelCatalog | undefined>
   private readonly now: () => number
   private readonly idFactory: () => string
   private readonly directory: string
   private readonly ledger: AgentsLedger | undefined
   private readonly failure: Error | undefined
+  private runOrder: string[] = []
 
   constructor(options: AgentsHostServiceOptions) {
+    const now = options.now ?? Date.now
     this.gateway = options.gateway
     this.workspaces = options.workspaces
     this.onSquadRun = options.onSquadRun
     this.describer = options.describer
     this.harness = options.harness
-    this.now = options.now ?? Date.now
+    this.presetsCache = new DiscoveryCache({ ttlMs: AGENTS_DISCOVERY_CACHE_TTL_MS, now })
+    this.catalogCache = new DiscoveryCache({ ttlMs: AGENTS_DISCOVERY_CACHE_TTL_MS, now })
+    this.now = now
     this.idFactory = options.idFactory ?? (() => crypto.randomUUID())
     this.directory = options.dir ?? agentsHomeDirectory()
     try {
@@ -104,20 +112,51 @@ export class AgentsHostService {
       this.ledger = undefined
       this.failure = isAgentsError(error) ? error : new AgentsError('ledger-corrupt', describe(error))
     }
-    if (this.ledger !== undefined) this.reconcileHarnessRuns()
+    if (this.ledger !== undefined) this.seedRunOrder()
   }
 
-  /** A clean unload cancels tracked runs; after an unclean crash the ledger may still hold a running harness record. */
-  private reconcileHarnessRuns(): void {
+  private seedRunOrder(): void {
     const ledger = this.ledger
     if (ledger === undefined) return
-    const stale = ledger.snapshot().runs.some(run => run.harness !== undefined && run.status === 'running')
-    if (!stale) return
-    ledger.mutate((document) => {
-      document.runs = document.runs.map(run => run.harness !== undefined && run.status === 'running'
-        ? { ...run, status: 'failed' as const, failure: 'the host restarted while this harness run was in flight' }
-        : run)
+    const data = ledger.snapshot()
+    const initial = [...ledger.snapshotHarnessRuns(), ...data.runs].sort((a, b) => b.createdAt - a.createdAt)
+    this.runOrder = initial.slice(0, RUN_HISTORY_LIMIT).map(run => run.id)
+  }
+
+  private trackRun(runId: string): void {
+    this.runOrder = [runId, ...this.runOrder.filter(id => id !== runId)].slice(0, RUN_HISTORY_LIMIT)
+  }
+
+  private prependHarnessRun(run: RunRecord): void {
+    this.requireLedger().mutateHarnessRuns((runs) => {
+      const index = runs.findIndex(candidate => candidate.id === run.id)
+      if (index >= 0) runs.splice(index, 1)
+      runs.unshift(structuredClone(run))
     })
+    this.trackRun(run.id)
+  }
+
+  private combinedRuns(dshRuns: readonly RunRecord[]): RunRecord[] {
+    const harnessRuns = this.ledger === undefined ? [] : this.ledger.snapshotHarnessRuns()
+    const byId = new Map<string, RunRecord>()
+    for (const run of harnessRuns) byId.set(run.id, run)
+    for (const run of dshRuns) byId.set(run.id, run)
+    const ordered: RunRecord[] = []
+    const seen = new Set<string>()
+    for (const id of this.runOrder) {
+      const run = byId.get(id)
+      if (run !== undefined && !seen.has(id)) {
+        seen.add(id)
+        ordered.push(run)
+      }
+    }
+    for (const run of byId.values()) {
+      if (!seen.has(run.id)) {
+        seen.add(run.id)
+        ordered.push(run)
+      }
+    }
+    return ordered.slice(0, RUN_HISTORY_LIMIT)
   }
 
   get ledgerFile(): string {
@@ -134,14 +173,13 @@ export class AgentsHostService {
 
   get state(): AgentsStateView {
     const data = this.requireLedger().snapshot()
-    return { teams: sortTeams(data.teams), runs: data.runs, host: { ownerPid: this.ownerPid } }
+    return { teams: sortTeams(data.teams), runs: this.combinedRuns(data.runs), host: { ownerPid: this.ownerPid } }
   }
 
   /** Omit unavailable preset, model and workspace fields; empty lists would claim none exist. */
   async stateView(): Promise<AgentsStateView> {
     const state = this.state
-    const presets = await listOfferedPresets(this.gateway)
-    const catalog = await listOfferedModelCatalog(this.gateway)
+    const [presets, catalog] = await Promise.all([this.offeredPresets(), this.offeredModelCatalog()])
     const workspaces = listOfferedWorkspaces(this.workspaces?.())
     const harnesses = this.harnessState()
     const sshHosts = this.harness?.sshHosts()
@@ -154,6 +192,20 @@ export class AgentsHostService {
       ...harnesses,
       ...(sshHosts === undefined ? {} : { sshHosts }),
     }
+  }
+
+  /** Drop offered presets and models when the Host announces registry or model changes. */
+  invalidateDiscovery(): void {
+    this.presetsCache.invalidate()
+    this.catalogCache.invalidate()
+  }
+
+  private async offeredPresets(): Promise<readonly string[] | undefined> {
+    return await this.presetsCache.get(() => loadOfferedPresets(this.gateway))
+  }
+
+  private async offeredModelCatalog(): Promise<AgentsModelCatalog | undefined> {
+    return await this.catalogCache.get(() => loadOfferedModelCatalog(this.gateway))
   }
 
   /** A broken harness ledger omits the harness fields instead of failing the squad page. */
@@ -178,7 +230,7 @@ export class AgentsHostService {
     if (this.describer === undefined) {
       throw new AgentsError('describe-unavailable', 'this deployment serves no model service, so no description can be written')
     }
-    const route = preferredModelRoute(await listOfferedModelCatalog(this.gateway))
+    const route = preferredModelRoute(await this.offeredModelCatalog())
     if (route === undefined) {
       throw new AgentsError('describe-unavailable', 'this deployment publishes no model route, so no description can be written')
     }
@@ -194,7 +246,7 @@ export class AgentsHostService {
 
   /** Open an ordinary chat session whose assistant uses the squad tools to design a definition with the operator. */
   async openSquadDesigner(request: SquadDesignRequestBody): Promise<SquadDesignResponseBody> {
-    const offered = await listOfferedPresets(this.gateway)
+    const offered = await this.offeredPresets()
     const agentPreset = offered?.includes('standard') === true ? 'standard' : undefined
     let sessionId: string
     try {
@@ -220,7 +272,8 @@ export class AgentsHostService {
   /** Return an empty view while the ledger is unusable so ordinary turns continue. */
   promptView(): AgentsLedgerData {
     if (this.ledger === undefined) return { teams: [], runs: [] }
-    return this.ledger.snapshot()
+    const data = this.ledger.snapshot()
+    return { teams: data.teams, runs: this.combinedRuns(data.runs) }
   }
 
   saveTeam(draft: TeamDraft): TeamDefinition {
@@ -392,9 +445,7 @@ export class AgentsHostService {
       createdAt: this.now(),
       status: 'running',
     }
-    this.requireLedger().mutate((document) => {
-      document.runs = [run, ...document.runs].slice(0, RUN_HISTORY_LIMIT)
-    })
+    this.prependHarnessRun(run)
     if (typeof harness.supportsProtocol === 'function' && harness.supportsProtocol(effectiveProfile)
       && harness.openSession !== undefined && harness.runSessionTurn !== undefined) {
       let sessionId: string
@@ -449,8 +500,9 @@ export class AgentsHostService {
   workspaceDirectory(workspaceId: string | undefined): string | undefined {
     if (workspaceId === undefined) return undefined
     try {
-      const row = this.workspaces?.()?.list().find(workspace => String(workspace.id) === workspaceId)
-      return typeof row?.path === 'string' && row.path !== '' ? row.path : undefined
+      const face = this.workspaces?.()
+      const row = face?.list().find(workspace => String(workspace.id) === workspaceId)
+      return workspaceRowDirectory(face, row)
     } catch {
       return undefined
     }
@@ -460,7 +512,8 @@ export class AgentsHostService {
   workspaceIdForPath(path: string | undefined): string | undefined {
     if (path === undefined || path === '') return undefined
     try {
-      const row = this.workspaces?.()?.list().find(workspace => workspace.path === path)
+      const face = this.workspaces?.()
+      const row = face?.list().find(workspace => workspaceRowDirectory(face, workspace) === path)
       return row === undefined ? undefined : String(row.id)
     } catch {
       return undefined
@@ -500,6 +553,10 @@ export class AgentsHostService {
   harnessLive(query: HarnessLiveQuery): HarnessLiveSessionView[] {
     if (this.harness?.live === undefined) return []
     return this.harness.live(query)
+  }
+
+  harnessLiveJson(query: HarnessLiveQuery): string {
+    return this.harness?.liveJson?.(query) ?? JSON.stringify({ sessions: this.harnessLive(query) })
   }
 
   async harnessMessage(id: string, text: string): Promise<HarnessLiveSessionView> {
@@ -557,6 +614,7 @@ export class AgentsHostService {
   }
 
   dispose(): void {
+    this.invalidateDiscovery()
     this.ledger?.dispose()
   }
 
@@ -759,9 +817,7 @@ export class AgentsHostService {
       kind: 'squad',
       ...(goal === undefined ? {} : { goal }),
     }
-    this.requireLedger().mutate((document) => {
-      document.runs = [run, ...document.runs].slice(0, RUN_HISTORY_LIMIT)
-    })
+    this.prependHarnessRun(run)
     return run
   }
 
@@ -785,11 +841,22 @@ export class AgentsHostService {
     this.requireLedger().mutate((document) => {
       document.runs = [run, ...document.runs].slice(0, RUN_HISTORY_LIMIT)
     })
+    this.trackRun(run.id)
     return run
   }
 
   private settleRun(runId: string, status: RunRecord['status'], failure?: string): void {
-    this.requireLedger().mutate((document) => {
+    const ledger = this.requireLedger()
+    if (ledger.snapshotHarnessRuns().some(run => run.id === runId)) {
+      ledger.mutateHarnessRuns((runs) => {
+        for (let index = 0; index < runs.length; index += 1) {
+          const current = runs[index]
+          if (current !== undefined && current.id === runId) runs[index] = { ...current, status, ...(failure === undefined ? {} : { failure }) }
+        }
+      })
+      return
+    }
+    ledger.mutate((document) => {
       document.runs = document.runs.map(run => run.id === runId
         ? { ...run, status, ...failure === undefined ? {} : { failure } }
         : run)
@@ -815,6 +882,7 @@ export class AgentsHostService {
     this.requireLedger().mutate((document) => {
       document.runs = [run, ...document.runs].slice(0, RUN_HISTORY_LIMIT)
     })
+    this.trackRun(run.id)
     return run
   }
 

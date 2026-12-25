@@ -4,6 +4,7 @@ import type { SubagentProvider } from '@deepseek-ai/dsh-subagent'
 import { isAgentsError } from '../src/core/errors.ts'
 import { AgentsDelegationRuntime, type DelegationSubagentsFace, type HarnessDelegateStarter } from '../src/host/delegation.ts'
 import type { HarnessHostFace } from '../src/host/harness-service.ts'
+import { MemberSessionBindings, memberBriefFor } from '../src/host/member-prompt.ts'
 import { briefSummary, teamAgentsContextText, type TeamHarnessInfo } from '../src/host/squad.ts'
 import { delegatePromptText, memberTargetHandle, resolveDelegateTarget, type DelegateTargetView } from '../src/host/team-delegate.ts'
 import type { HarnessProfile, MemberDefinition, TeamDefinition } from '../src/protocol.ts'
@@ -47,22 +48,28 @@ function harnessFace(profiles: readonly HarnessProfile[], adapters: Record<strin
   } as unknown as HarnessHostFace
 }
 
+const SPAWN_CAPABILITIES = { agentOptions: true, agentPreset: true, outputSchema: true, depthLimit: true }
+
 function spawnProvider(overrides: Partial<SubagentProvider> = {}): SubagentProvider {
   return {
     name: 'spawn',
-    capabilities: { agentOptions: true, agentPreset: true, outputSchema: true, depthLimit: true },
+    capabilities: SPAWN_CAPABILITIES,
     inheritsParentContext: false,
     continuable: true,
     ...overrides,
   }
 }
 
-function fakeSubagents(provider: SubagentProvider | undefined) {
+function fakeSubagents(provider: SubagentProvider | undefined, failStart = false) {
   const calls: Array<Parameters<DelegationSubagentsFace['startActivation']>[0]> = []
   const face: DelegationSubagentsFace = {
     async startActivation(spec) {
       calls.push(spec)
-      return { name: spec.name ?? 'agent-1' }
+      if (failStart) throw new Error('spawn failed')
+      return {
+        name: spec.name ?? 'agent-1',
+        ...(spec.childId === undefined ? {} : { childId: spec.childId }),
+      }
     },
     getProvider: () => provider,
     resolveMaxDepth: () => 1,
@@ -88,8 +95,11 @@ function buildRuntime(options: {
   provider?: SubagentProvider | undefined
   starter?: HarnessDelegateStarter | undefined
   resolvePreset?: (preset: string) => Promise<string | undefined>
+  bindMemberSession?: (binding: { sessionId: string; teamId: string; memberId: string }) => () => void
+  newSessionId?: () => string
+  failStart?: boolean
 } = {}) {
-  const subagents = fakeSubagents('provider' in options ? options.provider : spawnProvider())
+  const subagents = fakeSubagents('provider' in options ? options.provider : spawnProvider(), options.failStart === true)
   const harness = options.profiles === undefined ? undefined : harnessFace(options.profiles, options.adapters)
   const starter = 'starter' in options ? options.starter : fakeStarter().starter
   const runtime = new AgentsDelegationRuntime({
@@ -98,6 +108,8 @@ function buildRuntime(options: {
     ...(starter === undefined ? {} : { harnessStarter: () => starter }),
     subagents: () => subagents.face,
     ...(options.resolvePreset === undefined ? {} : { resolvePreset: options.resolvePreset }),
+    ...(options.bindMemberSession === undefined ? {} : { bindMemberSession: options.bindMemberSession }),
+    ...(options.newSessionId === undefined ? {} : { newSessionId: options.newSessionId }),
     providerName: 'spawn',
   })
   return { runtime, subagents }
@@ -234,6 +246,34 @@ describe('delegation runtime', () => {
     expect(subagents.calls[0]?.name).toBeUndefined()
   })
 
+  it('operator gets the member brief injected into a Host-delegated teammate and kept for follow-up turns', async () => {
+    // Given a bound member session, When its reserved child starts, Then the binding stays available so a later resumed teammate still receives the brief.
+    const bindings = new MemberSessionBindings()
+    const { runtime, subagents } = buildRuntime({
+      bindMemberSession: binding => bindings.bind(binding),
+      newSessionId: () => 'child-reserved',
+    })
+    const result = await runtime.delegate({ target: 'Research / Scout', prompt: 'Implement the sync endpoint' }, { parent, signal })
+    expect(result).toEqual({ name: 'agent-1' })
+    expect(subagents.calls[0]).toMatchObject({ childId: 'child-reserved', provider: 'spawn' })
+    await Promise.resolve()
+    const view = () => ({ teams: [teamOf()], runs: [], delegatedSessions: bindings.snapshot() })
+    expect(memberBriefFor({ agent: { id: 'child-reserved' } }, view())).toBe('Reads the diff\nand names the risky parts')
+    expect(bindings.snapshot()).toEqual([{ sessionId: 'child-reserved', teamId: 'team-1', memberId: 'member-1' }])
+  })
+
+  it('operator releases the reserved teammate brief binding when activation fails', async () => {
+    // Given a failing spawn activation, When the Host reserves a child id, Then the refusal is named and no stale binding remains.
+    const bindings = new MemberSessionBindings()
+    const { runtime } = buildRuntime({
+      bindMemberSession: binding => bindings.bind(binding),
+      newSessionId: () => 'child-failed',
+      failStart: true,
+    })
+    expect(await codeOf(() => runtime.delegate({ target: 'Scout', prompt: 'Go' }, { parent, signal }))).toBe('session-create-failed')
+    expect(bindings.snapshot()).toEqual([])
+  })
+
   it('operator passing description and name overrides the label and teammate name', async () => {
     // Given delegation arguments with description and name, When the member starts, Then the activation carries both values.
     const { runtime, subagents } = buildRuntime()
@@ -282,7 +322,8 @@ describe('delegation runtime', () => {
     expect(await codeOf(() => buildRuntime({ teams: [badPin] }).runtime.delegate({ target: 'Scout', prompt: 'Go' }, { parent, signal }))).toBe('model-pin-invalid')
     const missingProvider = buildRuntime({ provider: undefined })
     expect(await codeOf(() => missingProvider.runtime.delegate({ target: 'Scout', prompt: 'Go' }, { parent, signal }))).toBe('session-create-failed')
-    const noPreset = buildRuntime({ provider: spawnProvider({ capabilities: { agentOptions: true, agentPreset: false, outputSchema: true, depthLimit: true } }) })
+    const noPresetCapabilities = { ...SPAWN_CAPABILITIES, agentPreset: false }
+    const noPreset = buildRuntime({ provider: spawnProvider({ capabilities: noPresetCapabilities }) })
     expect(await codeOf(() => noPreset.runtime.delegate({ target: 'Scout', prompt: 'Go' }, { parent, signal }))).toBe('session-create-failed')
     expect(noPreset.subagents.calls).toEqual([])
   })

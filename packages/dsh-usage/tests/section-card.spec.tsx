@@ -2,18 +2,27 @@
 
 
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import type { ComponentProps } from 'react'
 import type { ConfigForm, ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
-import { UsageSectionCard, type UsageSettings } from '../src/client/UsageSectionCard.tsx'
+import { SECTION_POLL_MS, UsageSectionCard, type UsageSettings } from '../src/client/UsageSectionCard.tsx'
 import { UsageSettingsCardController, type UsageSettingsCardFace } from '../src/client/usage-settings-card.ts'
 import { type UsageStoreInstance, type UsageUiState } from '../src/client/usage-store.ts'
 import { emptyTotals, type ProviderSnapshotView, type UsageDayView, type UsageOverviewView } from '../src/core/types.ts'
 
 afterEach(() => {
   cleanup()
+  vi.unstubAllGlobals()
+  vi.useRealTimers()
   document.documentElement.lang = ''
+})
+
+beforeEach(() => {
+  vi.stubGlobal('fetch', vi.fn(async () => ({
+    ok: true,
+    json: async () => ({ show: false, remainingMs: 0 }),
+  })))
 })
 
 
@@ -383,6 +392,233 @@ describe('day pickers', () => {
 })
 
 
+function trendSnapshot(count: number, currentId: string): UsageOverviewView {
+  const snapshot = overview([])
+  const rows = Array.from({ length: count }, (_, index) => {
+    const total = (count - index) * 1000
+    return {
+      provider: `provider-${index + 1}`,
+      totals: { ...emptyTotals(), inputTokens: total, calls: count - index },
+      models: [0.5, 0.25, 0.15, 0.1].map((share, modelIndex) => ({
+        model: `model-${index + 1}-${modelIndex + 1}`,
+        totals: { ...emptyTotals(), inputTokens: Math.round(total * share), calls: 1 },
+      })),
+    }
+  })
+  snapshot.usage.range = {
+    from: '2026-01-01',
+    to: '2026-01-30',
+    totals: { ...emptyTotals(), inputTokens: rows.reduce((sum, row) => sum + row.totals.inputTokens, 0), calls: count },
+    providers: rows,
+  }
+  snapshot.current = { provider: currentId, model: '', source: 'live' }
+  return snapshot
+}
+
+function trendCardOf(container: HTMLElement): HTMLElement {
+  const card = container.querySelector('[data-dsh-part="trend-card"]')
+  if (!(card instanceof HTMLElement)) throw new Error('trend card not rendered')
+  return card
+}
+
+function trendRowIds(card: HTMLElement): Array<string | null> {
+  return Array.from(card.querySelectorAll('[data-dsh-layout="trend-provider"]')).map((el) => el.getAttribute('data-provider'))
+}
+
+describe('30-day trend', () => {
+  it('user sees the top five 30-day providers and expands model details on demand', () => {
+    // Given eight ranked providers with four models each and an in-top-five current route
+    document.documentElement.lang = 'zh-CN'
+    const { container } = render(<UsageSectionCard {...cardProps(trendSnapshot(8, 'provider-2'))} />)
+    const card = trendCardOf(container)
+    // When the trend card first renders
+    // Then only the top five providers appear and model rows stay collapsed
+    expect(trendRowIds(card)).toEqual(['provider-1', 'provider-2', 'provider-3', 'provider-4', 'provider-5'])
+    expect(within(card).getByText('当前').textContent).toBe('当前')
+    expect(within(card).queryByText('model-1-1')).toBeNull()
+    const toggle = within(card).getByRole('button', { name: /provider-1/ })
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    // When the user expands and then collapses the first provider row
+    fireEvent.click(toggle)
+    // Then all returned model rows for that provider appear, and collapse hides them again
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    expect(['model-1-1', 'model-1-2', 'model-1-3', 'model-1-4'].map((id) => within(card).getByText(id).textContent)).toEqual(['model-1-1', 'model-1-2', 'model-1-3', 'model-1-4'])
+    fireEvent.click(toggle)
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    expect(within(card).queryByText('model-1-1')).toBeNull()
+  })
+
+  it('user reveals and collapses remaining 30-day providers while keeping an out-of-top-five current provider visible', () => {
+    // Given eight providers where the current provider ranks eighth
+    document.documentElement.lang = 'zh-CN'
+    const { container } = render(<UsageSectionCard {...cardProps(trendSnapshot(8, 'provider-8'))} />)
+    const card = trendCardOf(container)
+    // When the trend card renders collapsed
+    const initialIds = trendRowIds(card)
+    // Then the top five plus the current provider appear in source order
+    expect(initialIds).toEqual(['provider-1', 'provider-2', 'provider-3', 'provider-4', 'provider-5', 'provider-8'])
+    const rows = card.querySelectorAll('[data-dsh-layout="trend-provider"]')
+    expect(within(rows[5] as HTMLElement).getByText('当前').textContent).toBe('当前')
+    expect(within(card).queryByText('provider-6')).toBeNull()
+    const showAll = within(card).getByRole('button', { name: '查看全部 8 个提供方' })
+    expect(showAll.getAttribute('aria-expanded')).toBe('false')
+    // When the user expands all providers and then collapses them
+    fireEvent.click(showAll)
+    // Then every provider appears with models still collapsed, and collapsing restores the compact set
+    expect(trendRowIds(card)).toEqual(['provider-1', 'provider-2', 'provider-3', 'provider-4', 'provider-5', 'provider-6', 'provider-7', 'provider-8'])
+    expect(within(card).queryByText('model-6-1')).toBeNull()
+    const collapseAll = within(card).getByRole('button', { name: '收起' })
+    expect(collapseAll.getAttribute('aria-expanded')).toBe('true')
+    fireEvent.click(collapseAll)
+    expect(trendRowIds(card)).toEqual(initialIds)
+  })
+
+  it('user sees no expand-all control for five or fewer 30-day providers', () => {
+    // Given four providers in the 30-day window
+    document.documentElement.lang = 'zh-CN'
+    const snapshot = trendSnapshot(4, 'provider-1')
+    // When the trend card renders
+    const { container } = render(<UsageSectionCard {...cardProps(snapshot)} />)
+    const card = trendCardOf(container)
+    // Then all four providers render and no expand-all button is offered
+    expect(trendRowIds(card)).toEqual(['provider-1', 'provider-2', 'provider-3', 'provider-4'])
+    expect(within(card).queryByRole('button', { name: /查看全部/ })).toBeNull()
+  })
+
+  it('user sees no redundant expand-all control when a sixth current provider already fills the compact list', () => {
+    // Given six providers where the current provider ranks sixth
+    document.documentElement.lang = 'zh-CN'
+    const snapshot = trendSnapshot(6, 'provider-6')
+    // When the trend card renders
+    const { container } = render(<UsageSectionCard {...cardProps(snapshot)} />)
+    const card = trendCardOf(container)
+    // Then all six providers already appear and no expand-all button is offered
+    expect(trendRowIds(card)).toHaveLength(6)
+    expect(trendRowIds(card)[5]).toBe('provider-6')
+    expect(within(card).queryByRole('button', { name: /查看全部/ })).toBeNull()
+  })
+})
+
+describe('UsageSectionCard partner banner', () => {
+  beforeEach(() => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ show: true, remainingMs: 120_000 }),
+    })))
+  })
+
+  it('user sees a sponsor-labeled banner only after the host confirms an active campaign', async () => {
+    // Given an enabled usage page with overview data
+    document.documentElement.lang = 'zh'
+    render(<UsageSectionCard {...cardProps(overview(mixed))} />)
+    // When the page waits for the host campaign decision
+    expect(screen.queryByRole('complementary', { name: '赞助商' })).toBeNull()
+    const banner = await screen.findByRole('complementary', { name: '赞助商' })
+    const links = within(banner).getAllByRole('link')
+    const expectedUrl = 'https://modelgo.ai/?utm_source=dsh-web&utm_medium=sponsorship&utm_content=app&campaign_id=dsh-web&ad_group_id=app'
+    // Then the banner offers sponsored new-tab links and an inline logo above the tab list
+    expect(links).toHaveLength(3)
+    expect(links.map((link) => link.getAttribute('href'))).toEqual([expectedUrl, expectedUrl, expectedUrl])
+    expect(links.map((link) => link.getAttribute('rel'))).toEqual([
+      'noopener noreferrer sponsored',
+      'noopener noreferrer sponsored',
+      'noopener noreferrer sponsored',
+    ])
+    expect(links.map((link) => link.getAttribute('target'))).toEqual(['_blank', '_blank', '_blank'])
+    expect(within(banner).getByRole('img', { name: 'ModelGo' }).getAttribute('src')?.startsWith('data:image/svg+xml;base64,')).toBe(true)
+    const tablist = screen.getByRole('tablist')
+    expect(banner.compareDocumentPosition(tablist) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0)
+  })
+
+  it('user switching between usage, plans and bank tabs keeps the same partner banner visible', async () => {
+    // Given an enabled usage page showing the partner banner on the usage tab
+    document.documentElement.lang = 'zh'
+    render(<UsageSectionCard {...cardProps(overview(mixed))} />)
+    const initialBanner = await screen.findByRole('complementary', { name: '赞助商' })
+    // When the user switches to the plans tab and then the token bank tab
+    fireEvent.click(screen.getByRole('tab', { name: '个人套餐' }))
+    const plansBanner = screen.getByRole('complementary', { name: '赞助商' })
+    fireEvent.click(screen.getByRole('tab', { name: 'Token 银行' }))
+    const bankBanner = screen.getByRole('complementary', { name: '赞助商' })
+    // Then the same banner element stays mounted across all three tabs
+    expect(plansBanner).toBe(initialBanner)
+    expect(bankBanner).toBe(initialBanner)
+  })
+
+  it('user disabling the plugin stops seeing the partner banner until re-enabled', async () => {
+    // Given an enabled usage page with the partner banner rendered
+    document.documentElement.lang = 'zh'
+    const live = fakeForm({ value: { enabled: true } })
+    render(<UsageSectionCard {...cardProps(overview(mixed))} settingsCard={cardOf(live.form)} />)
+    expect(await screen.findAllByRole('complementary', { name: '赞助商' })).toHaveLength(1)
+    // When the host reports the plugin disabled and then enabled again
+    act(() => { live.publish({ enabled: false }) })
+    const hiddenWhileDisabled = screen.queryByRole('complementary', { name: '赞助商' })
+    act(() => { live.publish({ enabled: true }) })
+    // Then the banner hides while disabled and returns once enabled
+    expect(hiddenWhileDisabled).toBeNull()
+    expect(await screen.findAllByRole('complementary', { name: '赞助商' })).toHaveLength(1)
+  })
+
+  it('user with English interface language sees the English sponsor disclosure and call to action', async () => {
+    // Given an enabled usage page with an English document language
+    document.documentElement.lang = 'en'
+    render(<UsageSectionCard {...cardProps(overview(mixed))} />)
+    // When the partner banner renders
+    const banner = await screen.findByRole('complementary', { name: 'Sponsored' })
+    // Then its tag and call-to-action link use the English copy
+    expect(within(banner).getByText('Sponsored').textContent).toBe('Sponsored')
+    expect(within(banner).getByRole('link', { name: 'Sign up' }).getAttribute('href')).toContain('utm_content=app')
+  })
+
+  it('user keeps the banner through successful reviews and stops seeing it at the campaign end', async () => {
+    // Given a campaign with two minutes remaining and successful periodic reviews
+    vi.useFakeTimers()
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ show: true, remainingMs: 120_000 }) })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ show: true, remainingMs: 60_000 }) })
+      .mockImplementation(() => new Promise(() => {})))
+    document.documentElement.lang = 'zh'
+    render(<UsageSectionCard {...cardProps(overview(mixed))} />)
+    await act(async () => { await Promise.resolve(); await Promise.resolve() })
+    expect(screen.getByRole('complementary', { name: '赞助商' }).getAttribute('aria-label')).toBe('赞助商')
+    // When one periodic review confirms the same active window
+    await act(async () => { vi.advanceTimersByTime(60_000); await Promise.resolve(); await Promise.resolve() })
+    // Then the banner never hides between reviews, but does hide at the actual end
+    expect(screen.getByRole('complementary', { name: '赞助商' }).getAttribute('aria-label')).toBe('赞助商')
+    await act(async () => { vi.advanceTimersByTime(60_000); await Promise.resolve(); await Promise.resolve() })
+    expect(screen.queryByRole('complementary', { name: '赞助商' })).toBeNull()
+  })
+
+  it('user stops seeing an active banner when a later review fails', async () => {
+    // Given a visible banner whose next review returns an HTTP failure
+    vi.useFakeTimers()
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ show: true, remainingMs: 120_000 }) })
+      .mockResolvedValue({ ok: false, status: 503, json: async () => ({}) }))
+    document.documentElement.lang = 'zh'
+    render(<UsageSectionCard {...cardProps(overview(mixed))} />)
+    await act(async () => { await Promise.resolve(); await Promise.resolve() })
+    expect(screen.getByRole('complementary', { name: '赞助商' }).getAttribute('aria-label')).toBe('赞助商')
+    // When the next periodic review fails before the campaign deadline
+    await act(async () => { vi.advanceTimersByTime(60_000); await Promise.resolve(); await Promise.resolve() })
+    // Then the previous authorization does not keep the banner visible
+    expect(screen.queryByRole('complementary', { name: '赞助商' })).toBeNull()
+  })
+
+  it('user sees no banner when the host cannot confirm the remote campaign', async () => {
+    // Given a host campaign request that fails
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('offline') }))
+    document.documentElement.lang = 'zh'
+    // When the usage page attempts its initial campaign check
+    render(<UsageSectionCard {...cardProps(overview(mixed))} />)
+    await act(async () => { await Promise.resolve(); await Promise.resolve() })
+    // Then the banner remains hidden
+    expect(screen.queryByRole('complementary', { name: '赞助商' })).toBeNull()
+    expect(fetch).toHaveBeenCalledWith('api/dsh-usage/partner', expect.objectContaining({ cache: 'no-store' }))
+  })
+})
+
 describe('UsageSectionCard disabled and failed states', () => {
   it('stops polling and keeps the header switch while the plugin is disabled', () => {
     const poll = vi.fn()
@@ -510,5 +746,32 @@ describe('peak marker', () => {
     const line = document.querySelector('[data-dsh-part="peak-status"]')
     expect(line?.getAttribute('data-peak')).toBe('off')
     expect(line?.textContent).toContain('空闲时段')
+  })
+})
+
+
+describe('UsageSectionCard polling cadence', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('user gets one overview refresh per minute while the usage section is visible', () => {
+    // Given an enabled section whose overview callback records when it runs
+    vi.useFakeTimers()
+    const start = new Date('2026-01-01T00:00:00Z').getTime()
+    vi.setSystemTime(start)
+    const fired: number[] = []
+    const live = fakeForm({ value: { enabled: true } })
+
+    // When the section stays open a few seconds short of one minute and then passes the mark
+    render(<UsageSectionCard {...cardProps(overview(mixed))} poll={() => { fired.push(Date.now()) }} settingsCard={cardOf(live.form)} />)
+    expect(SECTION_POLL_MS).toBe(60_000)
+    expect(fired).toEqual([start])
+    act(() => { vi.advanceTimersByTime(59_999) })
+    expect(fired).toEqual([start])
+    act(() => { vi.advanceTimersByTime(1) })
+
+    // Then the section loaded immediately and refreshes at its slower default interval
+    expect(fired).toEqual([start, start + 60_000])
   })
 })

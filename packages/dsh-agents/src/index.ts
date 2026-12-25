@@ -12,12 +12,13 @@ import { HarnessHostService } from './host/harness-service.ts'
 import { HarnessSubagentRuntime, type HarnessSubagentsFace } from './host/harness-subagent.ts'
 import type { HarnessSshFace } from './host/harness-ssh.ts'
 import { agentsHomeDirectory } from './host/home.ts'
-import { assembleIdentity, registerMemberPromptSeam, type MemberPromptRegistry } from './host/member-prompt.ts'
+import { assembleIdentity, MemberSessionBindings, registerMemberPromptSeam, type MemberPromptRegistry } from './host/member-prompt.ts'
 import { createAgentsTrust, makeAgentsRoutes } from './host/routes.ts'
 import { captureConnection, type HostConnectionReader } from './host/connection-trust.ts'
 import { createHostRunGateway, resolvePinnedPreset, type CommandDispatcherFace, type TypertGatewayFace, type WorkspaceRegistryFace } from './host/run-gateway.ts'
 import { NativeAgentMirror } from './host/native-mirror.ts'
 import { NativeLaunchCoordinator } from './host/native-launch.ts'
+import { AGENTS_HARNESS_NATIVE_SERVICE, createAgentsHarnessNativeFace } from './host/remote-harness.ts'
 import { AgentsHostService } from './host/service.ts'
 import { readService } from './host/services.ts'
 import { PLUGIN_TOOL_SECTION_ORDERS, visibleToolText } from './tool-surface.ts'
@@ -28,6 +29,7 @@ export const inject = ['systemPrompt', 'typertGateway', 'webServer']
 export type ConfigInput = {
   enabled?: boolean
   announceToAgent?: boolean
+  autoOpenTeamLive?: boolean
 }
 
 type ConfigField<T> = Volatile<T> | T
@@ -35,17 +37,21 @@ type ConfigField<T> = Volatile<T> | T
 export interface Config {
   enabled?: ConfigField<boolean>
   announceToAgent?: ConfigField<boolean>
+  autoOpenTeamLive?: ConfigField<boolean>
 }
 
-/** enabled reloads the row; announceToAgent is volatile so commits reach the running fiber. */
+/** enabled reloads the row; announceToAgent and autoOpenTeamLive are volatile so commits reach the running fiber. */
 export const Config: z<ConfigInput, Config> = z.object({
   enabled: z.boolean().default(true).description('Mount the agent squad ledger, its routes, the member-brief section, the squad tools, and the Team-mode switch a squad Lead needs.'),
   announceToAgent: z.boolean().default(false).volatile().description('Announce the squad tool surface to every agent through one system-prompt section. The section names only the tools this session can really see.'),
+  autoOpenTeamLive: z.boolean().default(true).volatile().description('Open the Squad live right-sidebar tab when a subagent starts running in the on-screen session and the tab is not already shown.'),
 })
 
 export const DEFAULT_ENABLED = true
 
 export const DEFAULT_ANNOUNCE_TO_AGENT = false
+
+export const DEFAULT_AUTO_OPEN_TEAM_LIVE = true
 
 function captureAgentsConnection(ctx: Context): HostConnectionReader {
   try {
@@ -262,12 +268,14 @@ export function apply(ctx: Context, config?: Config): void {
     onSquadRun: (run) => { if (run.sessionId !== undefined) enableTeamMode(run.sessionId) },
     harness: harnessService,
   })
+  const memberSessions = new MemberSessionBindings()
   const delegation = new AgentsDelegationRuntime({
     view: () => service.promptView(),
     harness: () => harnessService,
     harnessStarter: () => harnessSubagents,
     subagents: () => readService<HarnessSubagentsFace>(ctx, 'subagents', true),
     resolvePreset: preset => resolvePinnedPreset(gateway, preset),
+    bindMemberSession: binding => memberSessions.bind(binding),
   })
   const teamContext = (sessionId: string | undefined): string => {
     let teamMode = false
@@ -298,6 +306,9 @@ export function apply(ctx: Context, config?: Config): void {
         warn(ctx, '[dsh-agents] the squad ledger is unusable; every route answers with its named failure and the file is left untouched', error)
       }
       const isTrusted = createAgentsTrust(connection)
+      const invalidateDiscovery = (): void => { service.invalidateDiscovery() }
+      disposers.push(ctx.on('llm/models-updated', invalidateDiscovery))
+      disposers.push(ctx.on('llm/adapters-updated', invalidateDiscovery))
       const nativeMirror = new NativeAgentMirror({
         harness: harnessService,
         getService: name => readService(ctx, name, true),
@@ -325,13 +336,18 @@ export function apply(ctx: Context, config?: Config): void {
           if (agent?.ctx !== undefined && typeof presets?.recompose === 'function') await presets.recompose(agent.ctx, presetId)
         },
       })
+      const disposeNativeService = tryProvideService(ctx, AGENTS_HARNESS_NATIVE_SERVICE, createAgentsHarnessNativeFace({ harness: harnessService, mirror: nativeMirror }))
+      if (disposeNativeService !== undefined) disposers.push(disposeNativeService)
       disposers.push(() => { nativeMirror.dispose() })
       for (const route of makeAgentsRoutes(service, isTrusted, nativeLaunch)) disposers.push(ctx.webServer.register(route))
       void nativeMirror.restore().catch((error: unknown) => { warn(ctx, '[dsh-agents] native mirror restore failed', error) })
       const systemPrompt = resolveSystemPrompt(ctx)
       if (systemPrompt !== undefined) {
-        // Read the ledger at assemble time so edits apply on the next turn.
-        disposers.push(registerMemberPromptSeam(systemPrompt, () => service.promptView()))
+        // Read the ledger and active teammate bindings at assemble time so edits apply on the next turn.
+        disposers.push(registerMemberPromptSeam(systemPrompt, () => ({
+          ...service.promptView(),
+          delegatedSessions: memberSessions.snapshot(),
+        })))
         const squadRegistry = systemPrompt as unknown as SquadContextRegistry
         if (typeof squadRegistry.context === 'function') {
           disposers.push(registerSquadPromptContext(squadRegistry, teamContext))

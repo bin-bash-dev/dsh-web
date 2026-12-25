@@ -16,6 +16,9 @@ export const BRIEF_MAX_LENGTH = 4_000
 
 export const PIN_MAX_LENGTH = 200
 
+/** Pet ids come from the optional Pet plugin catalog; they are appearance references, never executable values. */
+export const PET_ID_MAX_LENGTH = 80
+
 export const ID_MAX_LENGTH = 128
 
 export const FIRST_MESSAGE_MAX_LENGTH = 32_000
@@ -145,6 +148,8 @@ export interface MemberDefinition {
   model?: string
   reasoningEffort?: string
   brief?: string
+  /** Optional Pet plugin appearance used by the squad roster and member detail. */
+  petId?: string
   createdAt: number
   updatedAt: number
 }
@@ -230,12 +235,6 @@ export interface HarnessAdapterInfo {
   docsUrl?: string
   /** Present when the adapter can drive its CLI through a persistent streaming protocol. */
   protocol?: HarnessProtocolKind
-}
-
-export interface HarnessProbeResult {
-  ok: boolean
-  version?: string
-  error?: string
 }
 
 /** One registered adapter's local CLI availability, discovered without saving a profile. */
@@ -348,6 +347,8 @@ export interface TeamDefinition {
   leadPreset?: string
   /** A harness profile makes the squad Lead an external CLI agent instead of a DSH session. */
   leadHarness?: string
+  /** Optional Pet plugin appearance for the Lead; members carry their own petId. */
+  leadPetId?: string
   order?: number
   createdAt: number
   updatedAt: number
@@ -362,7 +363,7 @@ export interface RunRecord {
   memberId?: string
   /** Absent on a harness run, which owns a CLI process instead of a DSH session. */
   sessionId?: string
-  /** Harness profile id of a harness-backed member run. */
+  /** Harness profile id of a harness run (member or squad Lead). */
   harness?: string
   createdAt: number
   status: 'running' | 'settled' | 'failed'
@@ -414,10 +415,6 @@ export interface TeamRequestBody {
   team: TeamDraft
 }
 
-export interface TeamResponseBody {
-  team: TeamDefinition
-}
-
 export interface TeamDeleteRequestBody {
   teamId: string
 }
@@ -425,10 +422,6 @@ export interface TeamDeleteRequestBody {
 export interface MemberRequestBody {
   teamId: string
   member: MemberDraft
-}
-
-export interface MemberResponseBody {
-  team: TeamDefinition
 }
 
 export interface MemberDeleteRequestBody {
@@ -446,10 +439,6 @@ export interface RunRequestBody {
   cwd?: string
   /** Leave session title to the official title generator instead of pinning "squad / member". */
   autoTitle?: boolean
-}
-
-export interface RunResponseBody {
-  run: RunRecord
 }
 
 /** The goal travels through team:squad, never through the reserved first user message. */
@@ -554,10 +543,6 @@ export interface HarnessRequestBody {
   harness: HarnessProfileDraft
 }
 
-export interface HarnessResponseBody {
-  harness: HarnessProfile
-}
-
 export interface HarnessDeleteRequestBody {
   harnessId: string
   confirm: true
@@ -582,19 +567,11 @@ export interface HarnessOptionsRequestBody {
   refresh?: boolean
 }
 
-export interface HarnessOptionsResponseBody {
-  options: HarnessOptionSet
-}
-
 export interface HarnessConfigureRequestBody {
   id: string
   model?: string
   reasoningEffort?: string
   sessionMode?: string
-}
-
-export interface HarnessConfigureResponseBody {
-  session: HarnessLiveSessionView
 }
 
 export interface HarnessRunRequestBody {
@@ -606,10 +583,6 @@ export interface HarnessRunRequestBody {
 export interface HarnessRunResponseBody {
   id: string
   session?: HarnessLiveSessionView
-}
-
-export interface OkResponseBody {
-  ok: true
 }
 
 export interface AgentsErrorBody {
@@ -665,13 +638,15 @@ function textField(value: unknown, field: string, max: number): Gate<string | un
   return { value: trimmed === '' ? undefined : trimmed }
 }
 
-const MEMBER_DRAFT_FIELDS = ['id', 'name', 'preset', 'harness', 'permission', 'model', 'reasoningEffort', 'brief'] as const
+const MEMBER_DRAFT_FIELDS = ['id', 'name', 'preset', 'harness', 'permission', 'model', 'reasoningEffort', 'brief', 'petId'] as const
+
+const PET_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/
 
 const HARNESS_DRAFT_FIELDS = ['id', 'name', 'adapter', 'description', 'enabled', 'command', 'model', 'reasoningEffort', 'cliProfile', 'settingsPath', 'settings', 'appDataDir', 'agent', 'sessionMode', 'authMethod', 'args', 'env', 'cwd', 'transport', 'sshHost', 'timeoutMs', 'permissions'] as const
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
 
-const TEAM_DRAFT_FIELDS = ['id', 'name', 'description', 'workspaceId', 'leadPreset', 'leadHarness', 'order'] as const
+const TEAM_DRAFT_FIELDS = ['id', 'name', 'description', 'workspaceId', 'leadPreset', 'leadHarness', 'leadPetId', 'order'] as const
 
 /** Refuse unknown fields so callers cannot smuggle ids or timestamps into a definition. */
 export function gateMemberDraft(value: unknown): Gate<MemberDraft> {
@@ -696,6 +671,9 @@ export function gateMemberDraft(value: unknown): Gate<MemberDraft> {
   if ('reason' in reasoningEffort) return reasoningEffort
   const brief = textField(draft.brief, 'brief', BRIEF_MAX_LENGTH)
   if ('reason' in brief) return brief
+  const petId = textField(draft.petId, 'pet id', PET_ID_MAX_LENGTH)
+  if ('reason' in petId) return petId
+  if (petId.value !== undefined && !PET_ID_PATTERN.test(petId.value)) return { reason: 'the pet id must be a lowercase catalog id' }
   const harness = textField(draft.harness, 'harness', HARNESS_ID_MAX_LENGTH)
   if ('reason' in harness) return harness
   if (harness.value !== undefined && !isHarnessId(harness.value)) {
@@ -714,6 +692,7 @@ export function gateMemberDraft(value: unknown): Gate<MemberDraft> {
       ...(model.value === undefined ? {} : { model: model.value }),
       ...(reasoningEffort.value === undefined ? {} : { reasoningEffort: reasoningEffort.value }),
       ...(brief.value === undefined ? {} : { brief: brief.value }),
+      ...(petId.value === undefined ? {} : { petId: petId.value }),
     },
   }
 }
@@ -813,7 +792,7 @@ export function gateHarnessDraft(value: unknown): Gate<HarnessProfileDraft> {
         return { reason: 'each env value must be text of at most ' + HARNESS_ENV_VALUE_MAX_LENGTH + ' characters' }
       }
       if (entry.includes('\u0000')) return { reason: 'an env value must not contain a NUL byte' }
-      out[key] = entry
+      Object.defineProperty(out, key, { value: entry, enumerable: true, writable: true, configurable: true })
     }
     env = out
   }
@@ -1049,6 +1028,7 @@ function parseMirrorSessionIdBody(value: unknown): NativeMirrorCancelBody | unde
 }
 
 export const parseNativeMirrorCancelBody = parseMirrorSessionIdBody
+export const parseNativeMirrorCloseBody = parseMirrorSessionIdBody
 export function parseNativeMirrorStatusBody(value: unknown): NativeMirrorStatusBody | undefined {
   const body = record(value)
   if (body === undefined || !exactKeys(body, ['localSessionId', 'refresh']) || (body.refresh !== undefined && typeof body.refresh !== 'boolean')) return undefined
@@ -1160,6 +1140,9 @@ export function gateTeamDraft(value: unknown): Gate<TeamDraft> {
   if ('reason' in leadPreset) return leadPreset
   const leadHarness = textField(draft.leadHarness, 'lead harness', HARNESS_ID_MAX_LENGTH)
   if ('reason' in leadHarness) return leadHarness
+  const leadPetId = textField(draft.leadPetId, 'lead pet id', PET_ID_MAX_LENGTH)
+  if ('reason' in leadPetId) return leadPetId
+  if (leadPetId.value !== undefined && !PET_ID_PATTERN.test(leadPetId.value)) return { reason: 'the lead pet id must be a lowercase catalog id' }
   if (leadHarness.value !== undefined && !isHarnessId(leadHarness.value)) {
     return { reason: 'the lead harness must be a lowercase profile id of at most ' + HARNESS_ID_MAX_LENGTH + ' characters' }
   }
@@ -1174,6 +1157,7 @@ export function gateTeamDraft(value: unknown): Gate<TeamDraft> {
       ...(workspaceId.value === undefined ? {} : { workspaceId: workspaceId.value }),
       ...(leadPreset.value === undefined ? {} : { leadPreset: leadPreset.value }),
       ...(leadHarness.value === undefined ? {} : { leadHarness: leadHarness.value }),
+      ...(leadPetId.value === undefined ? {} : { leadPetId: leadPetId.value }),
       ...(draft.order === undefined ? {} : { order: draft.order }),
     },
   }
@@ -1326,4 +1310,5 @@ export const DSH_AGENTS_ROUTE_PATHS = [
   DSH_AGENTS_API_PREFIX + '/native-mirror/configure',
   DSH_AGENTS_API_PREFIX + '/native-mirror/switch',
   DSH_AGENTS_API_PREFIX + '/native-mirror/status',
+  DSH_AGENTS_API_PREFIX + '/native-mirror/close',
 ] as const

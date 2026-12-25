@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { AgentsError } from '../core/errors.ts'
 import type { HarnessProfile } from '../protocol.ts'
 import type { HarnessAdapter } from './harness-adapter.ts'
-import { harnessShellJoin, harnessShellQuote } from './harness-shell.ts'
+import { assertSshLaunchCommand, harnessShellJoin, harnessShellQuote } from './harness-shell.ts'
 import {
   HARNESS_DIAGNOSTIC_MAX_BYTES,
   HARNESS_POLL_INTERVAL_MS,
@@ -24,10 +24,51 @@ import {
 } from './harness-runner.ts'
 
 const REMOTE_RUNS_RELATIVE = '/.dsh/dsh-agents/harness-runs'
-const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+
+// /proc/<pid>/stat field 22 (starttime) and field 5 (pgrp) are words 20 and 3 after the last ') '.
+const PID_START_FUNC = [
+  'p_start() {',
+  '  s=$(cat "/proc/$1/stat" 2>/dev/null) || s=',
+  '  if [ -n "$s" ]; then',
+  '    r=${s##*) }',
+  '    set -f',
+  '    set -- $r',
+  '    printf %s "${20-}"',
+  '  else',
+  '    LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null',
+  '  fi',
+  '  return 0',
+  '}',
+].join('\n')
+
+const PID_PGID_FUNC = [
+  'p_pgid() {',
+  '  s=$(cat "/proc/$1/stat" 2>/dev/null) || s=',
+  '  if [ -n "$s" ]; then',
+  '    r=${s##*) }',
+  '    set -f',
+  '    set -- $r',
+  '    printf %s "${3-}"',
+  '  else',
+  '    g=$(LC_ALL=C ps -o pgid= -p "$1" 2>/dev/null) || g=',
+  '    set -f',
+  '    set -- $g',
+  '    printf %s "${1-}"',
+  '  fi',
+  '  return 0',
+  '}',
+].join('\n')
 
 /** One raw log slice; base64 keeps each transport answer under dsh-ssh's 2 MiB cap. */
 const LOG_CHUNK_RAW_BYTES = 1_000_000
+
+// Combined base64 peaks at ~1.34 MB, staying under both 1.5 MiB budget and dsh-ssh's 2 MiB cap.
+const FAST_STDOUT_RAW_BYTES = 800_000
+const FAST_STDERR_RAW_BYTES = 200_000
+const LOG_FETCH_MAGIC = 'DSH_SSH_LOG_V1'
+const LOG_SPLIT_A = '__DSH_SSH_LOG_SPLIT_A__'
+const LOG_SPLIT_B = '__DSH_SSH_LOG_SPLIT_B__'
+const LOG_CLEANED = 'DSH_SSH_LOG_CLEANED'
 
 const KILL_GRACE_MS = 5_000
 
@@ -107,6 +148,62 @@ function parseExitCode(raw: string | undefined): number | null {
   return Number.isSafeInteger(value) ? value : null
 }
 
+function fastLogCommand(stdoutPath: string, stderrPath: string, directory: string, withCleanup: boolean): string {
+  const outQ = harnessShellQuote(stdoutPath)
+  const errQ = harnessShellQuote(stderrPath)
+  const lines = [
+    'tail -c ' + String(FAST_STDOUT_RAW_BYTES) + ' ' + outQ + ' 2>/dev/null | base64',
+    'printf \'\\n' + LOG_SPLIT_A + '\\n\'',
+    'tail -c ' + String(FAST_STDERR_RAW_BYTES) + ' ' + errQ + ' 2>/dev/null | base64',
+    'printf \'\\n' + LOG_SPLIT_B + '\\n\'',
+    'printf \'' + LOG_FETCH_MAGIC + '\\n\'',
+    'os=$(wc -c 2>/dev/null < ' + outQ + ' || printf 0)',
+    'es=$(wc -c 2>/dev/null < ' + errQ + ' || printf 0)',
+    'set -f; set -- $os; os=${1:-0}; set -- $es; es=${1:-0}',
+    'printf \'%s\\n\' "$os"',
+    'printf \'%s\\n\' "$es"',
+  ]
+  if (withCleanup) {
+    lines.push(
+      'if [ "$os" -le ' + String(FAST_STDOUT_RAW_BYTES) + ' ] 2>/dev/null && [ "$es" -le ' + String(FAST_STDERR_RAW_BYTES) + ' ] 2>/dev/null; then if rm -rf '
+        + harnessShellQuote(directory) + '; then printf \'' + LOG_CLEANED + '\\n\'; fi; fi',
+    )
+  }
+  return lines.join('\n')
+}
+
+function decodeFastSection(lines: readonly string[], size: number): string | undefined {
+  const b64 = lines.join('').replace(/\s+/g, '')
+  if (b64 !== '' && (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64) || b64.length % 4 !== 0)) return undefined
+  const buf = Buffer.from(b64, 'base64')
+  if (buf.length !== size || buf.toString('base64') !== b64) return undefined
+  return buf.toString('utf8')
+}
+
+function parseFastLogReply(stdout: string): { outText?: string; errText?: string; outSize: number; errSize: number; cleaned: boolean } | undefined {
+  const lines = stdout.split('\n')
+  const idxA = lines.indexOf(LOG_SPLIT_A)
+  if (idxA < 0) return undefined
+  const idxB = lines.indexOf(LOG_SPLIT_B, idxA + 1)
+  if (idxB <= idxA) return undefined
+  if ((lines[idxB + 1] ?? '') !== LOG_FETCH_MAGIC) return undefined
+  const outSizeRaw = (lines[idxB + 2] ?? '').trim()
+  const errSizeRaw = (lines[idxB + 3] ?? '').trim()
+  if (!/^\d+$/.test(outSizeRaw) || !/^\d+$/.test(errSizeRaw)) return undefined
+  const outSize = Number(outSizeRaw)
+  const errSize = Number(errSizeRaw)
+  if (!Number.isSafeInteger(outSize) || !Number.isSafeInteger(errSize)) return undefined
+  const trailer = lines.slice(idxB + 4).map(line => line.trim()).filter(line => line !== '')
+  const cleaned = trailer.length === 1 && trailer[0] === LOG_CLEANED
+  if (trailer.length > (cleaned ? 1 : 0)) return undefined
+  if (cleaned && (outSize > FAST_STDOUT_RAW_BYTES || errSize > FAST_STDERR_RAW_BYTES)) return undefined
+  const outText = outSize <= FAST_STDOUT_RAW_BYTES ? decodeFastSection(lines.slice(0, idxA), outSize) : undefined
+  if (outSize <= FAST_STDOUT_RAW_BYTES && outText === undefined) return undefined
+  const errText = errSize <= FAST_STDERR_RAW_BYTES ? decodeFastSection(lines.slice(idxA + 1, idxB), errSize) : undefined
+  if (errSize <= FAST_STDERR_RAW_BYTES && errText === undefined) return undefined
+  return { ...(outText === undefined ? {} : { outText }), ...(errText === undefined ? {} : { errText }), outSize, errSize, cleaned }
+}
+
 function remoteExit(state: HarnessSshExecResult): { state: 'exited' | 'lost' | 'running' | 'failed'; exitCode?: number | null; detail?: string } {
   const lines = state.stdout.split(/\r?\n/)
   const first = (lines[0] ?? '').trim()
@@ -143,15 +240,13 @@ export class SshHarnessRunner implements HarnessRunner {
     const directory = remoteHome.replace(/\/+$/, '') + REMOTE_RUNS_RELATIVE + '/' + runId
     const runCwd = remoteCwd(profile.cwd, remoteHome)
     const invocation = adapter.invocation(profile, { prompt: input.prompt, cwd: runCwd })
-    if (invocation.argv.length === 0 || invocation.argv[0].trim() === '') throw new Error('the harness adapter returned no command')
-    if (invocation.argv[0].startsWith('-')) throw new Error('the harness adapter returned an option-like command name')
+    assertSshLaunchCommand(profile.env, invocation.argv)
     const directoryQuoted = harnessShellQuote(directory)
     const stdoutPath = directory + '/stdout.log'
     const stderrPath = directory + '/stderr.log'
     const promptPath = directory + '/prompt.txt'
     const commandLines: string[] = ['cd ' + harnessShellQuote(runCwd) + ' || exit 125']
     for (const [key, value] of Object.entries(profile.env ?? {})) {
-      if (!ENV_KEY_RE.test(key)) throw new Error('the env key "' + key + '" is not a variable name')
       commandLines.push('export ' + key + '=' + harnessShellQuote(value))
     }
     const stdinRedirect = invocation.stdin === undefined ? ' < /dev/null' : ' < ' + harnessShellQuote(promptPath)
@@ -177,7 +272,16 @@ export class SshHarnessRunner implements HarnessRunner {
       await this.cleanup(face, alias, directory)
       throw new Error('the ssh harness files could not be prepared: ' + (error instanceof Error ? error.message : String(error)), { cause: error })
     }
-    const launch = 'cd ' + directoryQuoted + ' && { if command -v setsid >/dev/null 2>&1; then setsid nohup sh wrapper.sh </dev/null >/dev/null 2>&1 & else nohup sh wrapper.sh </dev/null >/dev/null 2>&1 & fi; echo $! > pid; cat pid; }'
+    const launch = [
+      'cd ' + directoryQuoted + ' || exit 1',
+      PID_START_FUNC,
+      'if command -v setsid >/dev/null 2>&1; then setsid nohup sh wrapper.sh </dev/null >/dev/null 2>&1 & else nohup sh wrapper.sh </dev/null >/dev/null 2>&1 & fi',
+      'p_val=$!',
+      'echo "$p_val" > pid',
+      's_val=$(p_start "$p_val")',
+      '(umask 077 && printf \'%s\\n\' "$s_val" > pid.start)',
+      'cat pid',
+    ].join('\n')
     let started: HarnessSshExecResult
     try {
       started = await face.exec(alias, launch, { timeoutMs: HARNESS_START_TIMEOUT_MS })
@@ -193,6 +297,36 @@ export class SshHarnessRunner implements HarnessRunner {
       throw new Error('the ssh harness could not start: ' + detail)
     }
     const pid = pidText
+    const exitPathQuoted = harnessShellQuote(directory + '/exit')
+    const pidPathQuoted = harnessShellQuote(directory + '/pid')
+    const pidStartPathQuoted = harnessShellQuote(directory + '/pid.start')
+    const precheckCommand = [
+      PID_START_FUNC,
+      PID_PGID_FUNC,
+      'p=' + harnessShellQuote(pid),
+      'case $p in',
+      '  \'\'|*[!0-9]*|0) printf \'skip\\n\' ;;',
+      '  *)',
+      '    if [ -f ' + pidStartPathQuoted + ' ]; then',
+      '      expected=$(cat ' + pidStartPathQuoted + ' 2>/dev/null) || expected=',
+      '      if kill -0 "$p" 2>/dev/null; then',
+      '        current=$(p_start "$p")',
+      '        if [ -n "$current" ] && [ "x$current" = "x$expected" ]; then',
+      '          g=$(p_pgid "$p")',
+      '          if [ -n "$g" ] && [ "x$g" = "x$p" ]; then printf \'group\\n\'; else printf \'pid\\n\'; fi',
+      '        else',
+      '          printf \'skip\\n\'',
+      '        fi',
+      '      else',
+      '        printf \'skip\\n\'',
+      '      fi',
+      '    else',
+      '      g=$(p_pgid "$p")',
+      '      if [ -n "$g" ] && [ "x$g" = "x$p" ]; then printf \'group\\n\'; else printf \'pid\\n\'; fi',
+      '    fi',
+      '    ;;',
+      'esac',
+    ].join('\n')
     let settled = false
     let settling = false
     let cancelled = false
@@ -206,8 +340,19 @@ export class SshHarnessRunner implements HarnessRunner {
     const closed = new Promise<void>((resolve) => { resolveClosed = resolve })
 
     const killRemote = async (signal: 'TERM' | 'KILL'): Promise<boolean> => {
-      const command = 'kill -' + signal + ' -' + pid + ' 2>/dev/null || kill -' + signal + ' ' + pid + ' 2>/dev/null || true'
       try {
+        const checked = await face.exec(alias, precheckCommand, { timeoutMs: 10_000 })
+        if (!checked.success || checked.exitCode !== 0) return false
+        const verdict = checked.stdout.trim()
+        if (verdict === 'skip') return true
+        let command: string
+        if (verdict === 'pid') {
+          command = 'kill -' + signal + ' ' + pid + ' 2>/dev/null || true'
+        } else if (verdict === 'group' || verdict === '') {
+          command = 'kill -' + signal + ' -' + pid + ' 2>/dev/null || kill -' + signal + ' ' + pid + ' 2>/dev/null || true'
+        } else {
+          return false
+        }
         const killed = await face.exec(alias, command, { timeoutMs: 10_000 })
         return killed.success
       } catch {
@@ -251,11 +396,24 @@ export class SshHarnessRunner implements HarnessRunner {
       let stdout = ''
       let stderr = ''
       let logError: string | undefined
+      let fastCleaned = false
       if (!lost) {
-        const out = await fetchLog(stdoutPath, HARNESS_STDOUT_MAX_BYTES)
+        let fast: ReturnType<typeof parseFastLogReply>
+        try {
+          const reply = await face.exec(alias, fastLogCommand(stdoutPath, stderrPath, directory, options.skipCleanup !== true), { timeoutMs: 30_000 })
+          fast = reply.success && reply.exitCode === 0 ? parseFastLogReply(reply.stdout) : undefined
+        } catch {
+          fast = undefined
+        }
+        const out = fast?.outText !== undefined
+          ? { text: fast.outText }
+          : await fetchLog(stdoutPath, HARNESS_STDOUT_MAX_BYTES)
+        const err = fast?.errText !== undefined
+          ? { text: fast.errText }
+          : await fetchLog(stderrPath, HARNESS_STDERR_MAX_BYTES)
+        fastCleaned = fast?.cleaned === true
         stdout = out.text
         if (out.error !== undefined) logError = 'the ssh stdout log could not be read: ' + out.error
-        const err = await fetchLog(stderrPath, HARNESS_STDERR_MAX_BYTES)
         stderr = err.text
         if (logError === undefined && err.error !== undefined) logError = 'the ssh stderr log could not be read: ' + err.error
       }
@@ -277,7 +435,7 @@ export class SshHarnessRunner implements HarnessRunner {
       settling = false
       resolveOutcome(outcome)
       resolveClosed()
-      if (options.skipCleanup !== true) await this.cleanup(face, alias, directory)
+      if (options.skipCleanup !== true && !fastCleaned) await this.cleanup(face, alias, directory)
     }
 
     const abortRun = (kind: 'cancel' | 'timeout'): void => {
@@ -309,9 +467,35 @@ export class SshHarnessRunner implements HarnessRunner {
       timeoutTimer.unref?.()
     }
 
-    const statusCommand = 'if [ -f ' + harnessShellQuote(directory + '/exit') + ' ]; then printf \'state=exited\\n\'; cat ' + harnessShellQuote(directory + '/exit')
-      + '; elif kill -0 "$(cat ' + harnessShellQuote(directory + '/pid') + ' 2>/dev/null)" 2>/dev/null; then printf \'state=running\\n\'; elif [ -f '
-      + harnessShellQuote(directory + '/exit') + ' ]; then printf \'state=exited\\n\'; cat ' + harnessShellQuote(directory + '/exit') + '; else printf \'state=lost\\n\'; fi'
+    const statusCommand = [
+      PID_START_FUNC,
+      'if [ -f ' + exitPathQuoted + ' ]; then',
+      "  printf 'state=exited\\n'",
+      '  cat ' + exitPathQuoted,
+      'else',
+      '  p=$(cat ' + pidPathQuoted + ' 2>/dev/null) || p=',
+      '  alive=0',
+      '  if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then alive=1; fi',
+      '  matched=0',
+      '  if [ "$alive" = 1 ]; then',
+      '    if [ -f ' + pidStartPathQuoted + ' ]; then',
+      '      expected=$(cat ' + pidStartPathQuoted + ' 2>/dev/null) || expected=',
+      '      current=$(p_start "$p")',
+      '      if [ -n "$current" ] && [ "x$current" = "x$expected" ]; then matched=1; fi',
+      '    else',
+      '      matched=1',
+      '    fi',
+      '  fi',
+      '  if [ "$matched" = 1 ]; then',
+      "    printf 'state=running\\n'",
+      '  elif [ -f ' + exitPathQuoted + ' ]; then',
+      "    printf 'state=exited\\n'",
+      '    cat ' + exitPathQuoted,
+      '  else',
+      "    printf 'state=lost\\n'",
+      '  fi',
+      'fi',
+    ].join('\n')
 
     const loop = async (): Promise<void> => {
       let failures = 0

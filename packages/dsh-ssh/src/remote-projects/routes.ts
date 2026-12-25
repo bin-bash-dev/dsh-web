@@ -20,11 +20,13 @@ import {
 } from '../protocol.ts'
 import { RemoteActionError, RemoteImageError, RemotePromptImageError, sanitizePromptImageName, type RemoteProjectsManager } from './manager.ts'
 import type { RemoteSessionMirror } from './mirror.ts'
+import type { RemoteHarnessBridge } from './harness.ts'
 
 export interface RemoteProjectsRoutesDeps {
   manager: RemoteProjectsManager
   allowed: (req: IncomingMessage) => boolean
   mirror?: RemoteSessionMirror
+  harness?: RemoteHarnessBridge
 }
 
 function queryParam(url: URL, name: string): string | undefined {
@@ -142,10 +144,17 @@ export function makeRemoteProjectsRoutes(deps: RemoteProjectsRoutesDeps): {
   upgrade: WebUpgradeRoute
   closeAllClients: () => void
 } {
-  const { manager, allowed, mirror } = deps
-  const mirrorMeta = (): { mirrors: string[]; mirrorTargets: ReturnType<RemoteSessionMirror['targets']> } => ({
+  const { manager, allowed, mirror, harness } = deps
+  const mirrorMeta = (): {
+    mirrors: string[]
+    mirrorTargets: ReturnType<RemoteSessionMirror['targets']>
+    mirrorParents: Record<string, string>
+    mirrorModes: Record<string, string>
+  } => ({
     mirrors: mirror?.sessionIds() ?? [],
     mirrorTargets: mirror?.targets() ?? [],
+    mirrorParents: typeof mirror?.parentMap === 'function' ? mirror.parentMap() : {},
+    mirrorModes: typeof mirror?.modeMap === 'function' ? mirror.modeMap() : {},
   })
 
   const guard = (req: IncomingMessage, res: ServerResponse, method: string): boolean => {
@@ -308,6 +317,46 @@ export function makeRemoteProjectsRoutes(deps: RemoteProjectsRoutesDeps): {
           writeJson(res, 200, await mirror.cancelMirror(body.localSessionId))
         } catch (error) {
           writeJson(res, 400, { error: errorMessageOf(error) })
+        }
+      },
+    },
+    {
+      kind: 'exact',
+      path: SSH_API.projectsMirrorModel,
+      handler: async (req, res) => {
+        if (!allowed(req)) {
+          writeJson(res, 403, { error: 'forbidden: loopback-only' })
+          return
+        }
+        if (req.method !== 'POST') {
+          writeJson(res, 405, { error: `method not allowed: ${req.method}` })
+          return
+        }
+        if (mirror === undefined) {
+          writeJson(res, 503, { error: 'remote session mirror is unavailable' })
+          return
+        }
+        const body = (await readJsonBody(req)) as Record<string, unknown> | null
+        if (
+          body === null
+          || typeof body.localSessionId !== 'string' || body.localSessionId.trim() === ''
+          || typeof body.provider !== 'string' || body.provider.trim() === ''
+          || typeof body.model !== 'string' || body.model.trim() === ''
+        ) {
+          writeJson(res, 400, { error: 'localSessionId, provider and model are required' })
+          return
+        }
+        try {
+          writeJson(res, 200, await mirror.selectModelMirror(body.localSessionId, {
+            provider: body.provider,
+            model: body.model,
+            ...(typeof body.reasoningEffort === 'string' ? { reasoningEffort: body.reasoningEffort } : {}),
+          }))
+        } catch (error) {
+          const code = error !== null && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
+            ? (error as { code: string }).code
+            : undefined
+          writeJson(res, 400, { error: errorMessageOf(error), ...(code !== undefined ? { code } : {}) })
         }
       },
     },
@@ -509,6 +558,17 @@ export function makeRemoteProjectsRoutes(deps: RemoteProjectsRoutesDeps): {
       kind: 'exact',
       path: SSH_API.projectsPromptImage,
       handler: async (req, res) => {
+        if (req.method === 'DELETE') {
+          if (!guard(req, res, 'DELETE')) return
+          const id = queryParam(new URL(req.url ?? '/', 'http://localhost'), 'id')
+          if (id === undefined) {
+            writeJson(res, 400, { error: 'id is required' })
+            return
+          }
+          manager.discardPromptImage(id)
+          writeJson(res, 200, { ok: true })
+          return
+        }
         if (!guard(req, res, 'POST')) return
         const mediaType = normalizePromptImageType(
           typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : undefined,
@@ -723,6 +783,55 @@ export function makeRemoteProjectsRoutes(deps: RemoteProjectsRoutesDeps): {
           const status = error instanceof RemoteImageError ? error.status : 500
           writeJson(res, status, { error: errorMessageOf(error) })
         }
+      },
+    },
+    {
+      kind: 'exact',
+      path: SSH_API.projectsHarnessCatalog,
+      handler: (req, res) => {
+        if (!guard(req, res, 'GET')) return
+        if (harness === undefined) {
+          writeJson(res, 200, { available: false, adapters: [], profiles: [] })
+          return
+        }
+        const result = harness.catalog()
+        writeJson(res, result.status, result.body)
+      },
+    },
+    {
+      kind: 'exact',
+      path: SSH_API.projectsHarnessOptions,
+      handler: async (req, res) => {
+        if (!guard(req, res, 'POST')) return
+        if (harness === undefined) {
+          writeJson(res, 503, { error: 'remote harness bridge is unavailable', code: 'harness-adapter-unavailable' })
+          return
+        }
+        const body = await readJsonBody(req, { objectOnly: true })
+        if (body === null) {
+          writeJson(res, 400, { error: 'invalid JSON body', code: 'invalid-request' })
+          return
+        }
+        const result = await harness.options(body)
+        writeJson(res, result.status, result.body)
+      },
+    },
+    {
+      kind: 'exact',
+      path: SSH_API.projectsHarnessLaunch,
+      handler: async (req, res) => {
+        if (!guard(req, res, 'POST')) return
+        if (harness === undefined) {
+          writeJson(res, 503, { error: 'remote harness bridge is unavailable', code: 'harness-adapter-unavailable' })
+          return
+        }
+        const body = await readJsonBody(req, { objectOnly: true })
+        if (body === null) {
+          writeJson(res, 400, { error: 'invalid JSON body', code: 'invalid-request' })
+          return
+        }
+        const result = await harness.launch(body)
+        writeJson(res, result.status, result.body)
       },
     },
   ]
