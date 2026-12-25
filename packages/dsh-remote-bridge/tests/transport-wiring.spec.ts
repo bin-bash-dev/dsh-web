@@ -192,6 +192,7 @@ describe('host transport plugin wiring and config', () => {
   })
 
   it('operator plugin config leaseControlUrl routes lease claim and release separately from rendezvous base', async () => {
+    // Given an isolated DSH_HOME and a stubbed global fetch recording lease and rendezvous requests
     const home = tempHome()
     const previousHome = process.env.DSH_HOME
     process.env.DSH_HOME = home
@@ -218,6 +219,7 @@ describe('host transport plugin wiring and config', () => {
       if (previousHome === undefined) delete process.env.DSH_HOME
       else process.env.DSH_HOME = previousHome
     })
+    // When the plugin mounts with a dedicated leaseControlUrl and finishes claim, rendezvous, and release
     const mounted = mountPlugin({
       relay: false,
       transportDirect: true,
@@ -241,6 +243,7 @@ describe('host transport plugin wiring and config', () => {
     for (let turn = 0; turn < 50 && !calls.includes('POST http://127.0.0.1:18790/lease-api/release'); turn += 1) {
       await new Promise<void>(resolve => { setImmediate(resolve) })
     }
+    // Then lease claim and release target leaseControlUrl while bundle rendezvous uses the rendezvous base
     expect(calls).toContain('PUT http://127.0.0.1:18790/lease-api/claim')
     expect(calls.some(line => line.startsWith('PUT http://127.0.0.1:18789/rendezvous/v1/bundles/'))).toBe(true)
     expect(calls).toContain('POST http://127.0.0.1:18790/lease-api/release')

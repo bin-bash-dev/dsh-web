@@ -37,10 +37,19 @@ function makeFakeCoordinator(overrides?: { mapping?: ObservedNatMapping; error?:
   return state
 }
 
-function flush(): Promise<void> { return new Promise(resolve => setTimeout(resolve, 10)) }
+async function waitForCondition(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error('condition was not met before deadline')
+    await new Promise<void>(resolve => setImmediate(resolve))
+  }
+}
 
 describe('UDP diagnostics runner and STUN target parsing', () => {
-  it('parses bracketed IPv6 and host:port targets and rejects malformed inputs', () => {
+  it('operator parses bracketed IPv6 and host:port targets and rejects malformed inputs', () => {
+    // Given host names, bracketed IPv6 literals, and malformed endpoint strings
+    // When targets and base URLs are parsed into STUN endpoints
+    // Then valid forms normalize to host and port and malformed inputs return undefined
     expect(parseStunServerTarget('stun.example.com')).toEqual({ address: 'stun.example.com', port: 3478 })
     expect(parseStunServerTarget(' stun.example.com:13478 ')).toEqual({ address: 'stun.example.com', port: 13478 })
     expect(parseStunServerTarget('[2001:db8::1]:3479')).toEqual({ address: '2001:db8::1', port: 3479 })
@@ -54,12 +63,15 @@ describe('UDP diagnostics runner and STUN target parsing', () => {
     expect(deriveStunServersFromBase(undefined)).toEqual([])
   })
 
-  it('stays off when disabled or without STUN servers and announces no UDP capabilities', () => {
+  it('operator keeps UDP diagnostics off when disabled or without STUN servers and announces no UDP capabilities', () => {
+    // Given a coordinator factory and disabled or server-less runner options
     const factory = vi.fn(() => makeFakeCoordinator().coordinator)
     const off = new UdpDiagnosticsRunner({ enabled: false, stunServers: [{ address: 's.example', port: 3478 }], createCoordinator: factory }, () => {})
+    // When the runners are started and a punch is requested
     expect(off.start()).toBe(false)
     expect(off.punch({ address: '203.0.113.9', port: 1234 } as unknown as UdpPunchTarget)).toBeUndefined()
 
+    // Then neither runner starts nor creates a coordinator, and capabilities stay empty
     const logs: string[] = []
     const noServers = new UdpDiagnosticsRunner({ enabled: true, stunServers: [], createCoordinator: factory }, m => logs.push(m))
     expect(noServers.start()).toBe(false)
@@ -69,7 +81,8 @@ describe('UDP diagnostics runner and STUN target parsing', () => {
     expect(logs.some(l => l.includes('no STUN'))).toBe(true)
   })
 
-  it('starts coordinator with binding/auto-echo enabled, records mapping and stops cleanly', async () => {
+  it('operator starts coordinator with binding/auto-echo enabled, records mapping and stops cleanly', async () => {
+    // Given an enabled runner backed by a fake coordinator with interval probing disabled
     const fake = makeFakeCoordinator()
     let captured: UdpPunchCoordinatorOptions | undefined
     const runner = new UdpDiagnosticsRunner({
@@ -78,10 +91,12 @@ describe('UDP diagnostics runner and STUN target parsing', () => {
       probeIntervalMs: 0,
       createCoordinator: (opts) => { captured = opts; return fake.coordinator },
     }, () => {})
+    // When the runner starts, probes now, and punches a reachable target
     expect(runner.start()).toBe(true)
     expect(runner.start()).toBe(true)
     await runner.probeNow()
-    await flush()
+    await waitForCondition(() => runner.snapshot().observedMapping !== undefined)
+    // Then the coordinator is configured for echo, records the mapping, and punch returns a verified result
     expect(captured).toMatchObject({ bindPort: 0, respondToBindingRequests: true, autoEcho: true })
     expect(fake.discoverCalls).toBeGreaterThanOrEqual(1)
     const snap = runner.snapshot()
@@ -89,9 +104,13 @@ describe('UDP diagnostics runner and STUN target parsing', () => {
     expect(snap.observedMapping?.address).toBe('203.0.113.40')
     expect(snap.lastError).toBeUndefined()
     expect(snap.capabilities).toEqual([])
-    expect(runner.punch({ address: '203.0.113.9', port: 1234 } as unknown as UdpPunchTarget)).toBeDefined()
+    const punchResult = await runner.punch({ address: '203.0.113.9', port: 1234 } as unknown as UdpPunchTarget)
+    expect(punchResult).toEqual({ ok: true, verified: true })
+    expect(fake.punchCalls).toBe(1)
+
+    // When the runner is stopped twice, it closes the coordinator once and refuses further punches
     runner.stop()
-    await flush()
+    await waitForCondition(() => fake.closeCalls === 1)
     expect(fake.closeCalls).toBe(1)
     expect(runner.snapshot().running).toBe(false)
     expect(runner.punch({ address: '203.0.113.9', port: 1234 } as unknown as UdpPunchTarget)).toBeUndefined()
@@ -99,7 +118,8 @@ describe('UDP diagnostics runner and STUN target parsing', () => {
     expect(fake.closeCalls).toBe(1)
   })
 
-  it('records STUN failure codes without reporting an observed mapping', async () => {
+  it('operator records STUN failure codes without reporting an observed mapping', async () => {
+    // Given an enabled runner whose fake coordinator rejects discovery with a STUN_TIMEOUT code
     const fake = makeFakeCoordinator({ error: Object.assign(new Error('timeout'), { code: 'STUN_TIMEOUT' }) })
     const opts: HostUdpDiagnosticsOptions = {
       enabled: true,
@@ -109,8 +129,10 @@ describe('UDP diagnostics runner and STUN target parsing', () => {
       createCoordinator: () => fake.coordinator,
     }
     const runner = new UdpDiagnosticsRunner(opts, () => {})
+    // When the runner starts and finishes a probe attempt
     expect(runner.start()).toBe(true)
     await runner.probeNow()
+    // Then the snapshot reports the failure code and no observed mapping
     const snap = runner.snapshot()
     expect(snap.lastError).toBe('STUN_TIMEOUT')
     expect(snap.observedMapping).toBeUndefined()

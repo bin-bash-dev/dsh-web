@@ -829,7 +829,7 @@ export class UdpPunchCoordinator {
         && attempt.target.port === rinfo.port && attempt.target.address === sourceAddress) {
         const rttMs = Math.max(0, Date.now() - attempt.startedAt)
         this.#removeAttempt(attempt)
-        this.#recordVerified(attempt, rttMs)
+        const verifiedPair = this.#recordVerified(attempt, rttMs)
         attempt.settled = true
         attempt.resolve({
           kind: 'udp-punch',
@@ -839,7 +839,7 @@ export class UdpPunchCoordinator {
           generation: attempt.generation,
           target: { ...attempt.target },
           ...(attempt.candidateId !== undefined ? { candidateId: attempt.candidateId } : {}),
-          verifiedAt: Date.now(),
+          verifiedAt: verifiedPair.verifiedAt,
           rttMs,
         })
         return
@@ -1139,10 +1139,16 @@ export class UdpPunchCoordinator {
     if (attempt.signal !== undefined && attempt.onAbort !== undefined) attempt.signal.removeEventListener('abort', attempt.onAbort)
   }
 
-  #recordVerified(attempt: PunchAttempt, rttMs: number): void {
-    const existing = this.#verified.get(attempt.key)
-    if (existing !== undefined) this.#dropVerified(attempt.key, existing)
+  #recordVerified(attempt: PunchAttempt, rttMs: number): VerifiedPairState {
     const now = Date.now()
+    const existing = this.#verified.get(attempt.key)
+    if (existing !== undefined && existing.generation === attempt.generation) {
+      existing.lastEchoAt = now
+      existing.rttMs = rttMs
+      if (existing.keepAliveTimer === undefined) this.#scheduleKeepalive(existing)
+      return existing
+    }
+    if (existing !== undefined) this.#dropVerified(attempt.key, existing)
     const pair: VerifiedPairState = {
       key: attempt.key,
       target: { ...attempt.target },
@@ -1161,6 +1167,7 @@ export class UdpPunchCoordinator {
     }
     this.#verified.set(attempt.key, pair)
     this.#scheduleKeepalive(pair)
+    return pair
   }
 
   #scheduleKeepalive(pair: VerifiedPairState): void {

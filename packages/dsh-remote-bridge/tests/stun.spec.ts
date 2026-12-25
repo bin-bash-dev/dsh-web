@@ -733,10 +733,12 @@ describe('UDP punch cookie authorization and wire format', () => {
     const verified = coordinator.verifiedTargets()
     expect(verified).toHaveLength(1)
     expect(verified[0]).toMatchObject({ target: { address: '127.0.0.1', port: peerPort }, candidateId: 'authorized-peer', generation: coordinator.generation })
+    expect(verified[0]?.verifiedAt).toBe(result.verifiedAt)
 
     const again = await coordinator.punch({ address: '127.0.0.1', port: peerPort, candidateId: 'authorized-peer' })
     expect(again.status).toBe('verified')
     expect(again.verifiedAt).toBe(result.verifiedAt)
+    expect(coordinator.verifiedTargets()[0]?.verifiedAt).toBe(result.verifiedAt)
   })
 
   it('operator UDP punch auto-echoes peer checks without mistaking an incoming check for reachability verification', async () => {
@@ -804,6 +806,44 @@ describe('UDP punch lifecycle: keepalive, generation cancellation, close, and ti
     inbox.clear()
     await expect(inbox.next(260)).rejects.toThrow(/timed out/)
     expect(inbox.size()).toBe(0)
+  })
+
+  it('operator UDP punch keeps first verifiedAt across duplicate echo responses and repeat punches', async () => {
+    // Given a verified punch pair on generation 1 with periodic keepalive active
+    const coordinator = trackCoordinator({
+      bindAddress: '127.0.0.1',
+      bindPort: 0,
+      keepAliveIntervalMs: 120,
+      checkTimeoutMs: 2000,
+      checkIntervalMs: 40,
+    })
+    await coordinator.bind()
+    const peer = await bindRawSocket()
+    const inbox = makeInbox(peer)
+    const target = { address: '127.0.0.1', port: rawPort(peer) }
+    const attempt = coordinator.punch(target, { timeoutMs: 1500, intervalMs: 40 })
+    const firstCheckEntry = await inbox.nextMatching(entry => parsePunchPacket(entry.packet)?.kind === 'check')
+    const firstCheck = parsePunchPacket(firstCheckEntry.packet)!
+    await udpSend(peer, encodePunchPacket('echo', firstCheck.cookie), coordinator.localEndpoint().port)
+    const firstResult = await attempt
+    const verifiedOnce = coordinator.verifiedTargets()
+    expect(firstResult.status).toBe('verified')
+    expect(verifiedOnce).toHaveLength(1)
+    const firstVerifiedAt = verifiedOnce[0]!.verifiedAt
+    expect(firstResult.verifiedAt).toBe(firstVerifiedAt)
+
+    // When duplicate echoes of the authorized cookie arrive and the same target is punched again
+    const receivedBefore = coordinator.shared.stats().punchPacketsReceived
+    await udpSend(peer, encodePunchPacket('echo', firstCheck.cookie), coordinator.localEndpoint().port)
+    await udpSend(peer, encodePunchPacket('echo', firstCheck.cookie), coordinator.localEndpoint().port)
+    await waitFor(() => coordinator.shared.stats().punchPacketsReceived >= receivedBefore + 2)
+    const again = await coordinator.punch(target)
+
+    // Then both duplicate responses and repeat punches preserve the original verifiedAt and single pair
+    expect(again.status).toBe('verified')
+    expect(again.verifiedAt).toBe(firstVerifiedAt)
+    expect(coordinator.verifiedTargets()).toHaveLength(1)
+    expect(coordinator.verifiedTargets()[0]?.verifiedAt).toBe(firstVerifiedAt)
   })
 
   it('operator UDP punch cancels in-flight attempts and clears verified pairs on generation advance, and rejects older generations', async () => {
