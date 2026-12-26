@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path'
 import { WS_PATH } from '../core/protocol.ts'
 import { dshHome } from './dsh-home.ts'
 import type { RelayBridgeStart } from './relay-connector.ts'
+import { BoundedSerialSendQueue, CLOSE_TRY_AGAIN_LATER, OutboundBackpressureError } from './send-queue.ts'
 
 export const BRIDGE_AUTH_HEADER = 'authorization'
 export const BRIDGE_HOP_BY_HOP = new Set([
@@ -226,6 +227,13 @@ export interface RelayBridgeConnectorOptions {
   maxDelayMs?: number
   timerFn?: (fn: () => void, ms: number) => { unref?: () => void }
   onState?: (state: RelayBridgeState) => void
+  relayQueueLimits?: {
+    readonly softFrames?: number
+    readonly softBytes?: number
+    readonly hardFrames?: number
+    readonly hardBytes?: number
+    readonly slowTimeoutMs?: number
+  }
 }
 
 interface BridgePeer {
@@ -248,6 +256,7 @@ export class RelayBridgeConnector {
   private readonly requests = new Map<number, http.ClientRequest>()
   private readonly responses = new Map<number, http.IncomingMessage>()
   private readonly peers = new Map<number, BridgePeer>()
+  private relayQueue: BoundedSerialSendQueue | undefined
 
   private readonly options: RelayBridgeConnectorOptions
 
@@ -309,6 +318,20 @@ export class RelayBridgeConnector {
   private attach(socket: import('node:net').Socket, head: Buffer): void {
     this.socket = socket
     this.attempts = 0
+    const limits = this.options.relayQueueLimits
+    this.relayQueue = new BoundedSerialSendQueue({
+      socket,
+      closeTransport: (code, reason) => {
+        if (this.socket !== socket) return
+        this.teardown(code, reason)
+        socket.destroy()
+      },
+      ...(limits?.softFrames !== undefined ? { softFrames: limits.softFrames } : {}),
+      ...(limits?.softBytes !== undefined ? { softBytes: limits.softBytes } : {}),
+      ...(limits?.hardFrames !== undefined ? { hardFrames: limits.hardFrames } : {}),
+      ...(limits?.hardBytes !== undefined ? { hardBytes: limits.hardBytes } : {}),
+      ...(limits?.slowTimeoutMs !== undefined ? { slowTimeoutMs: limits.slowTimeoutMs } : {}),
+    })
     this.parser = createBridgeFrameParser((frame) => { this.onBridgeFrame(frame) })
     socket.on('data', (incoming: Buffer) => { this.parser?.(incoming) })
     socket.on('error', () => undefined)
@@ -333,7 +356,36 @@ export class RelayBridgeConnector {
   private write(opcode: number, body: Buffer): void {
     const socket = this.socket
     if (socket === undefined || socket.destroyed) return
-    socket.write(encodeBridgeFrame(opcode, body))
+    const frame = encodeBridgeFrame(opcode, body)
+    const queue = this.relayQueue
+    if (queue === undefined) {
+      socket.write(frame)
+      return
+    }
+    try {
+      queue.enqueue(frame, opcode !== 0x2)
+    } catch (error) {
+      if (!(error instanceof OutboundBackpressureError)) throw error
+      const chunk = opcode === 0x2 ? decodeChunk(body) : undefined
+      if (chunk === undefined) return
+      if (chunk.kind === WS_TEXT || chunk.kind === WS_BINARY) {
+        const peer = this.peers.get(chunk.id)
+        if (peer !== undefined) {
+          this.peers.delete(chunk.id)
+          peer.close(CLOSE_TRY_AGAIN_LATER, 'relay send queue overloaded')
+        }
+      } else if (chunk.kind === HTTP_BODY) {
+        const response = this.responses.get(chunk.id)
+        if (response !== undefined) {
+          this.responses.delete(chunk.id)
+          response.destroy()
+        }
+      }
+    }
+  }
+
+  get outboundQueueStats(): { readonly frames: number; readonly bytes: number } {
+    return { frames: this.relayQueue?.queuedFrames ?? 0, bytes: this.relayQueue?.queuedBytes ?? 0 }
   }
 
   private onBridgeFrame(frame: BridgeFrame): void {
@@ -609,7 +661,9 @@ export class RelayBridgeConnector {
     this.timer = undefined
   }
 
-  private teardown(): void {
+  private teardown(closeCode = 1000, closeReason = 'connector-closed'): void {
+    this.relayQueue?.dispose()
+    this.relayQueue = undefined
     for (const [id, response] of this.responses) {
       this.responses.delete(id)
       response.destroy()
@@ -620,7 +674,7 @@ export class RelayBridgeConnector {
     }
     for (const [id, peer] of this.peers) {
       this.peers.delete(id)
-      peer.close(1000, 'connector-closed')
+      peer.close(closeCode, closeReason)
     }
   }
 

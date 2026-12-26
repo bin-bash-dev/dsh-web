@@ -1,7 +1,6 @@
 
-import type { IncomingMessage } from 'node:http'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { Duplex } from 'node:stream'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-api-gateway'
 import type {} from '@deepseek-ai/dsh-host-webserver'
@@ -9,7 +8,6 @@ import type {} from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import { ApprovalRegistry } from './core/approvals.ts'
-import type { ConnectionAuth } from './core/connection.ts'
 import { DeviceRoster } from './core/devices.ts'
 import { createRemoteBridgeFace, RemoteBridgeRegistry, REMOTE_BRIDGE_SERVICE } from './core/extension.ts'
 import { JobRoster, type JobRegistryFace } from './core/jobs.ts'
@@ -97,7 +95,14 @@ import {
 } from './host/relay-secondary.ts'
 import { TunnelManager, type TunnelPhase } from './host/tunnel.ts'
 import { tunnelPlanOf, type TunnelPlan } from './host/tunnel-plan.ts'
-import { isWebSocketUpgrade, presentedTokenOf, readSecWebSocketKey, refuseUpgrade, serveUpgrade } from './host/websocket.ts'
+import { createBridgeUpgradeHandler } from './host/websocket.ts'
+import { HostTransportGateway } from './host/host-transport.ts'
+import { goObservedUrlFromControlUrl } from './host/nat-connectivity.ts'
+import { deriveStunServersFromBase, parseStunServerTarget } from './host/udp-diagnostics.ts'
+import type { StunServerTarget } from './host/stun.ts'
+import { loadOrCreateTransportSigner, type TransportSigner } from './host/transport-identity.ts'
+import { RendezvousPublisher, rendezvousBaseFromControlUrl } from './host/rendezvous.ts'
+import type { HostTransportFace } from './core/transport.ts'
 
 export const name = 'remote-bridge'
 
@@ -106,6 +111,12 @@ export const inject = ['typertGateway', 'webServer', 'tools']
 export const ROSTER_PATH = 'remote-bridge/devices.json'
 
 export const EFFORT_PATH = 'remote-bridge/model-efforts.json'
+
+export const HOST_TRANSPORT_KEY_PATH = 'remote-bridge/host-transport-key.json'
+export const RENDEZVOUS_LEASE_PATH = 'remote-bridge/rendezvous-lease.json'
+export const TRANSPORT_DIRECT_ENV = 'DSH_REMOTE_BRIDGE_TRANSPORT_DIRECT'
+export const RENDEZVOUS_URL_ENV = 'DSH_REMOTE_BRIDGE_RENDEZVOUS_URL'
+export const LEASE_CONTROL_URL_ENV = 'DSH_REMOTE_BRIDGE_LEASE_CONTROL_URL'
 
 export const TURN_END_QUIET_MAX_ENV = 'DSH_REMOTE_BRIDGE_TURN_END_QUIET_MAX_MS'
 
@@ -123,36 +134,6 @@ function localTimeZone(): string | undefined {
   }
 }
 
-function makeUpgradeHandler(hub: BridgeHub, roster: DeviceRoster, log: (message: string) => void) {
-  return async (req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> => {
-    if (!isWebSocketUpgrade(req)) {
-      refuseUpgrade(socket, 400, 'Bad Request')
-      return
-    }
-    const key = readSecWebSocketKey(req)
-    if (key === undefined) {
-      refuseUpgrade(socket, 400, 'Bad Request')
-      return
-    }
-    try {
-      await roster.load()
-    } catch (error) {
-      log(`could not read the device roster: ${String(error)}`)
-      refuseUpgrade(socket, 503, 'Service Unavailable')
-      return
-    }
-    const token = presentedTokenOf(req)
-    const device = token === undefined ? undefined : roster.authenticate(token)
-    const auth: ConnectionAuth | undefined = device === undefined ? undefined : { deviceId: device.deviceId }
-    serveUpgrade({
-      socket,
-      secWebSocketKey: key,
-      head,
-      hub,
-      ...(auth === undefined ? {} : { auth }),
-    })
-  }
-}
 
 
 
@@ -377,6 +358,20 @@ export interface Config {
 
 
   relaySecondaryPublicSuffix?: string
+
+  transportDirect?: boolean
+  transportBindHost?: string
+  transportPort?: number
+  transportPublicOrigins?: string[]
+  transportTlsKeyPath?: string
+  transportTlsCertPath?: string
+  rendezvous?: boolean
+  rendezvousUrl?: string
+  leaseControlUrl?: string
+  transportMdns?: boolean
+  transportNat?: boolean
+  transportUdpDiagnostics?: boolean
+  transportStunServers?: string[]
 }
 
 export interface ResolvedBridgeConfig {
@@ -394,6 +389,19 @@ export interface ResolvedBridgeConfig {
   relayPublicSuffix: string
   relaySecondaryControlUrl: string | undefined
   relaySecondaryPublicSuffix: string | undefined
+  transportDirect: boolean
+  transportBindHost: string
+  transportPort: number
+  transportPublicOrigins: string[]
+  transportTlsKeyPath: string | undefined
+  transportTlsCertPath: string | undefined
+  rendezvous: boolean
+  rendezvousUrl: string | undefined
+  leaseControlUrl: string | undefined
+  transportMdns: boolean
+  transportNat: boolean
+  transportUdpDiagnostics: boolean
+  transportStunServers: string[]
 }
 
 function configFieldsOf(raw: unknown): Record<string, unknown> {
@@ -440,6 +448,23 @@ export function resolveBridgeConfig(raw: unknown, env: NodeJS.ProcessEnv = proce
     relayPublicSuffix: optionalTextField(fields, 'relayPublicSuffix') ?? RELAY_BASE_SUFFIX,
     relaySecondaryControlUrl: optionalTextField(fields, 'relaySecondaryControlUrl'),
     relaySecondaryPublicSuffix: optionalTextField(fields, 'relaySecondaryPublicSuffix'),
+    transportDirect: booleanField(fields, 'transportDirect', env[TRANSPORT_DIRECT_ENV] === '1' || env[TRANSPORT_DIRECT_ENV] === 'true'),
+    transportBindHost: optionalTextField(fields, 'transportBindHost') ?? '0.0.0.0',
+    transportPort: typeof fields.transportPort === 'number' && Number.isInteger(fields.transportPort) && fields.transportPort >= 0 && fields.transportPort <= 65_535 ? fields.transportPort : 0,
+    transportPublicOrigins: Array.isArray(fields.transportPublicOrigins)
+      ? fields.transportPublicOrigins.filter((item): item is string => typeof item === 'string' && item.trim() !== '').map(item => item.trim())
+      : [],
+    transportTlsKeyPath: optionalTextField(fields, 'transportTlsKeyPath'),
+    transportTlsCertPath: optionalTextField(fields, 'transportTlsCertPath'),
+    rendezvous: booleanField(fields, 'rendezvous', true),
+    rendezvousUrl: optionalTextField(fields, 'rendezvousUrl') ?? optionalTextField(env, RENDEZVOUS_URL_ENV),
+    leaseControlUrl: optionalTextField(fields, 'leaseControlUrl') ?? optionalTextField(env, LEASE_CONTROL_URL_ENV),
+    transportMdns: booleanField(fields, 'transportMdns', false),
+    transportNat: booleanField(fields, 'transportNat', false),
+    transportUdpDiagnostics: booleanField(fields, 'transportUdpDiagnostics', false),
+    transportStunServers: Array.isArray(fields.transportStunServers)
+      ? fields.transportStunServers.filter((item): item is string => typeof item === 'string' && item.trim() !== '').map(item => item.trim())
+      : [],
   }
 }
 
@@ -1207,6 +1232,29 @@ function applyImpl(ctx: Context, config?: unknown): void {
     liveIngress.armRelay?.()
   }
 
+  const liveHostTransport: { gateway?: HostTransportGateway } = {}
+  const liveRendezvous: { publisher?: RendezvousPublisher } = {}
+  let cachedTransportSigner: TransportSigner | undefined
+  let transportSignerLoaded = false
+  const hostTransportSigner = (): TransportSigner | undefined => {
+    if (!transportSignerLoaded) {
+      transportSignerLoaded = true
+      try {
+        cachedTransportSigner = loadOrCreateTransportSigner(join(dshHome(), HOST_TRANSPORT_KEY_PATH))
+      } catch (error) {
+        log('host transport identity key could not be loaded for secure sessions: ' + (error instanceof Error ? error.name : 'error'))
+      }
+    }
+    return cachedTransportSigner
+  }
+  hostTransportSigner()
+  const hostTransportFace: HostTransportFace | undefined = settings.transportDirect
+    ? {
+      available: () => liveHostTransport.gateway?.available() === true,
+      bundle: (forceFresh?: boolean) => liveHostTransport.gateway?.bundle(forceFresh),
+    }
+    : undefined
+
   const hub = new BridgeHub({
     extensions,
     gateway: ctx.typertGateway,
@@ -1227,6 +1275,11 @@ function applyImpl(ctx: Context, config?: unknown): void {
     turnEndQuiet,
     onPushRegistered: () => { watchers.sync() },
     ...(relayFace === undefined ? {} : { relay: relayFace }),
+    ...(hostTransportFace === undefined ? {} : { hostTransport: hostTransportFace }),
+    secureSession: {
+      signer: hostTransportSigner,
+      rendezvous: () => liveRendezvous.publisher,
+    },
     onDeviceEnrolled: () => { wakeRelay() },
     now: () => Date.now(),
     clientTimeZone: localTimeZone,
@@ -1269,7 +1322,7 @@ function applyImpl(ctx: Context, config?: unknown): void {
 
 
       auth: 'anonymous',
-      handler: makeUpgradeHandler(hub, roster, log),
+      handler: createBridgeUpgradeHandler(hub, roster, log),
     }
     const disposeUpgrade = ctx.webServer.registerUpgrade(upgradeRoute)
     const disposeRoute = ctx.webServer.register(makePairTokenRoute({
@@ -1301,6 +1354,90 @@ function applyImpl(ctx: Context, config?: unknown): void {
       jobs.dispose()
     }
   }, 'remote-bridge: protocol v1 routes')
+
+  ctx.effect(() => {
+    if (!settings.transportDirect) return () => {}
+    let tls: { key: Buffer; cert: Buffer } | undefined
+    if (settings.transportTlsKeyPath !== undefined || settings.transportTlsCertPath !== undefined) {
+      if (settings.transportTlsKeyPath === undefined || settings.transportTlsCertPath === undefined) {
+        log('host transport TLS needs both transportTlsKeyPath and transportTlsCertPath — direct listener stays off')
+        return () => {}
+      }
+      try {
+        tls = { key: readFileSync(settings.transportTlsKeyPath), cert: readFileSync(settings.transportTlsCertPath) }
+      } catch (error) {
+        log('host transport TLS files could not be read — direct listener stays off: ' + (error instanceof Error ? error.message : String(error)))
+        return () => {}
+      }
+    }
+    const gateway = new HostTransportGateway({
+      hub,
+      roster,
+      log,
+      keyFile: join(dshHome(), HOST_TRANSPORT_KEY_PATH),
+      bindHost: settings.transportBindHost,
+      port: settings.transportPort,
+      ...(tls === undefined ? {} : { tls }),
+      publicOrigins: settings.transportPublicOrigins,
+      mdns: settings.transportMdns,
+      nat: {
+        enabled: settings.transportNat,
+        ...(() => {
+          const observedUrl = goObservedUrlFromControlUrl(settings.relaySecondaryControlUrl ?? settings.relayControlUrl)
+          return observedUrl === undefined ? {} : { observedUrl }
+        })(),
+      },
+      udpDiagnostics: {
+        enabled: settings.transportUdpDiagnostics,
+        stunServers: ((): StunServerTarget[] => {
+          const explicit = settings.transportStunServers
+            .map(item => parseStunServerTarget(item))
+            .filter((item): item is StunServerTarget => item !== undefined)
+          if (explicit.length > 0) return explicit
+          return deriveStunServersFromBase(settings.rendezvousUrl ?? settings.relaySecondaryControlUrl)
+        })(),
+      },
+    })
+    let publisher: RendezvousPublisher | undefined
+    if (settings.rendezvous) {
+      const baseUrl = settings.rendezvousUrl ?? (rendezvousBaseFromControlUrl(settings.relaySecondaryControlUrl) ?? rendezvousBaseFromControlUrl(settings.relayControlUrl))
+      if (baseUrl !== undefined) {
+        try {
+          publisher = new RendezvousPublisher({
+            baseUrl,
+            leaseControlUrl: settings.leaseControlUrl,
+            leaseFile: join(dshHome(), RENDEZVOUS_LEASE_PATH),
+            port: () => gateway.port,
+            bundle: (forceFresh?: boolean) => gateway.bundle(forceFresh),
+            grant: () => roster.relayGrant()?.grant,
+            pluginVersion: () => readPluginVersion(),
+            log,
+          })
+        } catch (error) {
+          log('rendezvous publisher configuration rejected: ' + (error instanceof Error ? error.message : String(error)))
+        }
+      }
+    }
+    liveRendezvous.publisher = publisher
+    let disposed = false
+    liveHostTransport.gateway = gateway
+    void gateway.start().then(() => {
+      if (disposed) {
+        gateway.stop()
+        return
+      }
+      publisher?.start()
+    }).catch((error: unknown) => {
+      if (!disposed) log('host transport listener failed to start: ' + (error instanceof Error ? error.message : String(error)))
+    })
+    return () => {
+      disposed = true
+      liveHostTransport.gateway = undefined
+      liveRendezvous.publisher = undefined
+      if (publisher !== undefined) void publisher.stop()
+      gateway.stop()
+    }
+  }, 'remote-bridge: host transport gateway')
 
 
 

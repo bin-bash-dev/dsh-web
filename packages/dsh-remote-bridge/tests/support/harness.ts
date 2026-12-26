@@ -19,6 +19,7 @@ import type { SquadTransport } from '../../src/core/squads.ts'
 import type { TurnEndQuietGate } from '../../src/core/turn-end-quiet.ts'
 import { UsageService, type UsageFaces } from '../../src/core/usage.ts'
 import type { RelayTierFace } from '../../src/core/connection.ts'
+import type { HostTransportFace } from '../../src/core/transport.ts'
 import type { BridgeGateway, GatewayInvokeRequest, GatewayPeer } from '../../src/core/wire.ts'
 
 export interface WireFrame {
@@ -243,6 +244,7 @@ export interface HarnessOptions {
   readonly turnEndQuiet?: TurnEndQuietGate
   readonly onPushRegistered?: () => void
   readonly relay?: RelayTierFace
+  readonly hostTransport?: HostTransportFace
 }
 
 /**
@@ -334,6 +336,7 @@ export function makeConnection(options: HarnessOptions = {}): ConnectionHarness 
     ...(options.turnEndQuiet === undefined ? {} : { turnEndQuiet: options.turnEndQuiet }),
     ...(options.onPushRegistered === undefined ? {} : { onPushRegistered: options.onPushRegistered }),
     ...(options.relay === undefined ? {} : { relay: options.relay }),
+    ...(options.hostTransport === undefined ? {} : { hostTransport: options.hostTransport }),
     now: () => Date.now(),
     clientTimeZone: () => 'Asia/Shanghai',
     log: (message: string) => { logs.push(message) },
@@ -434,6 +437,7 @@ export function makeBareHub(options: HarnessOptions = {}): BareHubHarness {
     ...(options.turnEndQuiet === undefined ? {} : { turnEndQuiet: options.turnEndQuiet }),
     ...(options.onPushRegistered === undefined ? {} : { onPushRegistered: options.onPushRegistered }),
     ...(options.relay === undefined ? {} : { relay: options.relay }),
+    ...(options.hostTransport === undefined ? {} : { hostTransport: options.hostTransport }),
     now: () => Date.now(),
     clientTimeZone: () => undefined,
     log: (message: string) => { logs.push(message) },

@@ -35,6 +35,21 @@ describe('配置面沿用老插件的字段名与缺省值', () => {
       cfTunnelId: undefined,
       relayControlUrl: RELAY_CONTROL_URL,
       relayPublicSuffix: RELAY_BASE_SUFFIX,
+      relaySecondaryControlUrl: undefined,
+      relaySecondaryPublicSuffix: undefined,
+      transportDirect: false,
+      transportBindHost: '0.0.0.0',
+      transportPort: 0,
+      transportPublicOrigins: [],
+      transportTlsKeyPath: undefined,
+      transportTlsCertPath: undefined,
+      rendezvous: true,
+      rendezvousUrl: undefined,
+      leaseControlUrl: undefined,
+      transportMdns: false,
+      transportNat: false,
+      transportUdpDiagnostics: false,
+      transportStunServers: [],
     })
   })
 
@@ -67,6 +82,21 @@ describe('配置面沿用老插件的字段名与缺省值', () => {
       cfTunnelId: 'tunnel',
       relayControlUrl: RELAY_CONTROL_URL,
       relayPublicSuffix: RELAY_BASE_SUFFIX,
+      relaySecondaryControlUrl: undefined,
+      relaySecondaryPublicSuffix: undefined,
+      transportDirect: false,
+      transportBindHost: '0.0.0.0',
+      transportPort: 0,
+      transportPublicOrigins: [],
+      transportTlsKeyPath: undefined,
+      transportTlsCertPath: undefined,
+      rendezvous: true,
+      rendezvousUrl: undefined,
+      leaseControlUrl: undefined,
+      transportMdns: false,
+      transportNat: false,
+      transportUdpDiagnostics: false,
+      transportStunServers: [],
     })
   })
 
